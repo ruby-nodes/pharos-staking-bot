@@ -65,6 +65,14 @@ class Settings(BaseSettings):
 
     max_alert_age_s: int = Field(7200, gt=0)
     eval_interval_s: float = Field(60.0, gt=0)
+    # Decision 2 (provisional): 100 bps (1%) and no absolute floor; users override per subscription.
+    alert_default_bps: int = Field(100, ge=0, le=10_000)
+    # How long an epoch-close digest waits for reconciliation at the boundary before it is sent with
+    # "unavailable" for the entities that could not be read.
+    digest_max_wait_s: float = Field(900.0, gt=0)
+    outbox_max_attempts: int = Field(8, ge=1, le=100)
+    outbox_lease_s: float = Field(120.0, gt=0)
+    outbox_poll_s: float = Field(2.0, gt=0)
     max_watch_validators: int = Field(20, ge=1)
     max_watch_wallets: int = Field(10, ge=1)
     discovery_cooldown_s: float = Field(30.0, ge=0)

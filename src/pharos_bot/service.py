@@ -4,28 +4,37 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from eth_utils import to_checksum_address
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from pharos_chain.discovery import DiscoveryResult, SourceOutcome, discover
 from pharos_chain.reader import BlockHeader, ChainReader
-from pharos_chain.results import Ok, Unavailable
-from pharos_chain.state import PoolRead, WalletRead, read_pools, read_positions
+from pharos_chain.results import Ok, Result, Unavailable
+from pharos_chain.state import PoolRead, WalletRead, effective_stake, read_pools, read_positions
+from pharos_common.logs import hash_user_id
 from pharos_common.settings import Settings
 from pharos_store import models as m
 from pharos_store import repo
 from pharos_store.rows import addr_str, pool_row, ts
 
+from .render import WEI
 from .views import ChainContext
 
 ADDRESS_RE = re.compile(r"^(0x)?[0-9a-fA-F]{40}$")
 POOL_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 LABEL_RE = re.compile(r"^[\w .\-]{1,32}$")
+ALERT_TYPES = {
+    "user": ("epoch_close",),
+    "pool": ("validator_status", "validator_stake"),
+    "wallet": ("position_change",),
+}
+THRESHOLD_ALERTS = ("validator_stake", "position_change")
 
 
 class UserError(Exception):
@@ -55,6 +64,17 @@ def parse_label(text: str | None) -> str | None:
     return text
 
 
+def parse_alert_threshold(text: str) -> tuple[int | None, int | None]:
+    text = text.strip().lower()
+    bps = re.fullmatch(r"([0-9]{1,10}) *bps", text)
+    if bps and int(bps[1]) <= 2**31 - 1:
+        return None, int(bps[1])
+    amount = re.fullmatch(r"([0-9]{1,60})(?:\.([0-9]{1,18}))? *pros", text)
+    if amount:
+        return int(amount[1]) * WEI + int((amount[2] or "").ljust(18, "0")), None
+    raise UserError("Reply with a nonnegative amount like 12.5 PROS (up to 18 decimal places), or an integer like 100 bps.")
+
+
 class Cooldown:
     def __init__(self, seconds: float, clock: Any = time.monotonic) -> None:
         self.seconds = seconds
@@ -69,6 +89,14 @@ class Cooldown:
 
     def hit(self, key: Any) -> None:
         self._last[key] = self.clock()
+
+
+@dataclass(frozen=True)
+class DelegatorList:
+    pool_id: bytes
+    header: BlockHeader
+    implementation: str
+    addresses: tuple[str, ...]
 
 
 class BotService:
@@ -135,6 +163,17 @@ class BotService:
         async with self.engine.begin() as conn:
             await conn.execute(pg_insert(m.tg_user).values(user_id=user_id).on_conflict_do_nothing())
 
+    async def set_blocked(self, user_id: int, blocked: bool) -> None:
+        """Record whether a known user blocked the bot. Never creates a user; writes only on a state change."""
+        u = m.tg_user.c
+        stmt = update(m.tg_user).where(u.user_id == user_id)
+        if blocked:
+            stmt = stmt.where(u.blocked_at.is_(None)).values(blocked_at=func.now())
+        else:
+            stmt = stmt.where(u.blocked_at.is_not(None)).values(blocked_at=None)
+        async with self.engine.begin() as conn:
+            await conn.execute(stmt)
+
     async def delete_user(self, user_id: int) -> None:
         async with self.engine.begin() as conn:
             addrs = list((await conn.execute(select(m.watch_wallet.c.address).where(m.watch_wallet.c.user_id == user_id))).scalars())
@@ -192,6 +231,48 @@ class BotService:
             row = (await conn.execute(select(m.pool_snapshot).where(m.pool_snapshot.c.pool_id == pool_id))).mappings().first()
         return dict(row) if row else None
 
+    async def delegators(self, pool_id: bytes) -> DelegatorList | Unavailable:
+        impl = await self.expected_impl()
+        if impl is None:
+            return Unavailable("gate_closed", await self.gate_detail())
+        pinned = await self.pinned()
+        if isinstance(pinned, Unavailable):
+            return pinned
+        batch = await self.reader.read_many([self.reader.call("getPoolDelegators", pool_id)], pinned.number, impl)
+        if batch.impl_changed:
+            return Unavailable("gate_closed", "contract implementation changed; verification pending")
+        result = batch.results[0]
+        if isinstance(result, Unavailable):
+            return result
+        if batch.block != pinned.number or batch.implementation != impl or not isinstance(result, Ok):
+            return Unavailable("transport", "list could not be verified at the pinned block")
+        return DelegatorList(pool_id, pinned, impl, result.value)
+
+    async def delegator_stakes(
+        self, listing: DelegatorList, start: int, limit: int,
+    ) -> list[tuple[str, Result]] | Unavailable:
+        impl = await self.expected_impl()
+        if impl is None:
+            return Unavailable("gate_closed", await self.gate_detail())
+        if impl != listing.implementation:
+            return Unavailable("gate_closed", "contract implementation changed; reopen /delegators")
+        addresses = listing.addresses[start : start + limit]
+        if not addresses:
+            return []
+        calls = [
+            self.reader.call(fn, listing.pool_id, address)
+            for address in addresses for fn in ("getDelegator", "getPendingStakeInfo")
+        ]
+        batch = await self.reader.read_many(calls, listing.header.number, impl)
+        if batch.impl_changed:
+            return Unavailable("gate_closed", "contract implementation changed; verification pending")
+        if batch.block != listing.header.number:
+            return Unavailable("header_not_found", "pinned block no longer readable; reopen /delegators")
+        if batch.implementation != impl:
+            return Unavailable("transport", "stake reads could not be verified at the pinned block")
+        return [(address, effective_stake(batch.results[2 * i], batch.results[2 * i + 1]))
+                for i, address in enumerate(addresses)]
+
     async def refresh_validator(self, user_id: int, pool_id: bytes) -> dict[str, Any] | str:
         key = (user_id, pool_id)
         wait = self.refresh_cooldown.remaining(key)
@@ -220,6 +301,62 @@ class BotService:
 
     # ------------------------------------------------------------ watchlists
 
+    async def _seed_alerts(self, conn: AsyncConnection, user_id: int, scopes: list[tuple[str, bytes]]) -> None:
+        rows = [
+            dict(user_id=user_id, scope_type=scope, scope_id=key, alert_type=kind,
+                 bps=self.settings.alert_default_bps if kind in THRESHOLD_ALERTS else None)
+            for scope, key in scopes for kind in ALERT_TYPES[scope]
+        ]
+        await conn.execute(pg_insert(m.alert_subscription).values(rows).on_conflict_do_nothing(
+            index_elements=["user_id", "scope_type", "scope_id", "alert_type"]))
+
+    @staticmethod
+    def _remove_scope_alerts(user_id: int, scope: str, key: bytes):
+        a = m.alert_subscription.c
+        return delete(m.alert_subscription).where(a.user_id == user_id, a.scope_type == scope, a.scope_id == key)
+
+    async def alerts(self, user_id: int) -> list[dict[str, Any]]:
+        a, v, w = m.alert_subscription.c, m.watch_validator.c, m.watch_wallet.c
+        async with self.engine.begin() as conn:
+            await conn.execute(pg_insert(m.tg_user).values(user_id=user_id).on_conflict_do_nothing())
+            pools = (await conn.execute(select(v.pool_id).where(v.user_id == user_id))).scalars().all()
+            wallets = (await conn.execute(select(w.address).where(w.user_id == user_id))).scalars().all()
+            # Existing M1 watchlists may not have explicit subscription rows yet.
+            await self._seed_alerts(conn, user_id, [
+                ("user", b""), *(("pool", p) for p in pools), *(("wallet", address) for address in wallets),
+            ])
+            query = (
+                select(m.alert_subscription, m.pool.c.ref, w.label)
+                .select_from(m.alert_subscription)
+                .outerjoin(m.watch_validator, (a.scope_type == "pool") & (v.user_id == a.user_id) & (v.pool_id == a.scope_id))
+                .outerjoin(m.pool, m.pool.c.pool_id == v.pool_id)
+                .outerjoin(m.watch_wallet, (a.scope_type == "wallet") & (w.user_id == a.user_id) & (w.address == a.scope_id))
+                .where(a.user_id == user_id, (v.pool_id.is_not(None) | w.address.is_not(None) | (a.scope_type == "user")))
+                .order_by(a.id)
+            )
+            return [dict(row) for row in (await conn.execute(query)).mappings()]
+
+    async def alert_threshold_editable(self, user_id: int, sub_id: int) -> bool:
+        a = m.alert_subscription.c
+        async with self.engine.connect() as conn:
+            return (await conn.execute(select(a.id).where(
+                a.user_id == user_id, a.id == sub_id, a.alert_type.in_(THRESHOLD_ALERTS)))).scalar() is not None
+
+    async def toggle_alert(self, user_id: int, sub_id: int) -> bool:
+        a = m.alert_subscription.c
+        async with self.engine.begin() as conn:
+            res = await conn.execute(update(m.alert_subscription).where(
+                a.user_id == user_id, a.id == sub_id).values(enabled=~a.enabled))
+        return bool(res.rowcount)
+
+    async def set_alert_threshold(self, user_id: int, sub_id: int, text: str) -> bool:
+        abs_wei, bps = parse_alert_threshold(text)
+        a = m.alert_subscription.c
+        async with self.engine.begin() as conn:
+            res = await conn.execute(update(m.alert_subscription).where(
+                a.user_id == user_id, a.id == sub_id, a.alert_type.in_(THRESHOLD_ALERTS)).values(abs_wei=abs_wei, bps=bps))
+        return bool(res.rowcount)
+
     async def watch(self, user_id: int, pool_id: bytes) -> str:
         async with self.engine.begin() as conn:
             n = (await conn.execute(select(func.count()).select_from(m.watch_validator).where(m.watch_validator.c.user_id == user_id))).scalar()
@@ -230,12 +367,14 @@ class BotService:
             if n >= self.settings.max_watch_validators:
                 return "cap"
             await conn.execute(insert(m.watch_validator).values(user_id=user_id, pool_id=pool_id))
+            await self._seed_alerts(conn, user_id, [("user", b""), ("pool", pool_id)])
         return "added"
 
     async def unwatch(self, user_id: int, pool_id: bytes) -> bool:
         async with self.engine.begin() as conn:
             res = await conn.execute(delete(m.watch_validator).where(m.watch_validator.c.user_id == user_id,
                                                                     m.watch_validator.c.pool_id == pool_id))
+            await conn.execute(self._remove_scope_alerts(user_id, "pool", pool_id))
         return bool(res.rowcount)
 
     async def watched(self, user_id: int) -> list[dict[str, Any]]:
@@ -261,11 +400,13 @@ class BotService:
             if n >= self.settings.max_watch_wallets:
                 return "cap"
             await conn.execute(insert(m.watch_wallet).values(user_id=user_id, address=address, label=label))
+            await self._seed_alerts(conn, user_id, [("user", b""), ("wallet", address)])
         return "added"
 
     async def remove_wallet(self, user_id: int, address: bytes) -> bool:
         async with self.engine.begin() as conn:
             res = await conn.execute(delete(m.watch_wallet).where(m.watch_wallet.c.user_id == user_id, m.watch_wallet.c.address == address))
+            await conn.execute(self._remove_scope_alerts(user_id, "wallet", address))
             await conn.execute(delete(m.wallet_pool_manual).where(m.wallet_pool_manual.c.user_id == user_id,
                                                                   m.wallet_pool_manual.c.address == address))
             await self._forget_orphans(conn, [address])
@@ -396,6 +537,16 @@ class BotService:
             base = await repo.get_baseline(conn)
             gate = await repo.get_gate(conn)
         return cur, base, gate["implementation"] if gate else None
+
+    async def admin_outbox_status(self, user_id: int) -> tuple[int, datetime | None]:
+        if user_id not in self.settings.admin_user_ids:
+            raise UserError("Admin status is restricted to configured admins.")
+        q = m.notification_outbox.c
+        async with self.engine.begin() as conn:
+            await conn.execute(insert(m.admin_audit).values(admin_hash=hash_user_id(user_id), action="status"))
+            backlog, oldest = (await conn.execute(select(func.count(), func.min(q.created_at)).where(
+                q.status.in_(("pending", "retry", "sending"))))).one()
+        return backlog, oldest
 
     async def heartbeat(self, ok: bool, error: str | None = None) -> None:
         async with self.engine.begin() as conn:

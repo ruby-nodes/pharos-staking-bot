@@ -47,6 +47,8 @@ Entry: architecture approved (done 2026-11-30).
 
 Goal: configurable alerts with reliable, deduplicated delivery.
 
+Validate on Pharos Atlantic testnet first. Run the six-epoch delivery check there before repeating it on mainnet for milestone exit.
+
 Entry: M1 exit criteria met; open decisions 2, 3, 5 and 6 in [architecture.md](./architecture.md#open-decisions) answered.
 
 ### Tasks

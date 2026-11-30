@@ -369,14 +369,21 @@ Typed environment variables loaded with pydantic-settings; the process exits on 
 | # | Decision | Needed by |
 |---|---|---|
 | 1 | Upgrade policy: `manual` (default) or `auto_structural` | M3 |
-| 2 | Alert defaults: stake thresholds (proposed 1% or a user-set absolute amount), which position changes alert by default, digest contents | M2 |
-| 3 | Whether the pool-level `ValidatorReward` total may appear in the epoch-close digest under Decision 7 | M2 |
+| 2 | ~~Alert defaults~~ Provisionally answered 2026-11-30, see below | M2 |
+| 3 | ~~Pool-level `ValidatorReward` total in the digest~~ Provisionally answered 2026-11-30, see below | M2 |
 | 4 | Alerts delayed by a gate pause: send a delayed digest or drop alerts older than `MAX_ALERT_AGE_S` (proposed 2 h) | M3 |
-| 5 | Crash-window policy: resend (default) or mark `uncertain` | M2 |
-| 6 | Newly rediscovered pools: add automatically with a notice, or ask the user | M2 |
+| 5 | ~~Crash-window policy~~ Provisionally answered 2026-11-30, see below | M2 |
+| 6 | ~~Newly rediscovered pools~~ Provisionally answered 2026-11-30, see below | M2 |
 | 7 | Per-user caps (proposed 20 validators, 10 wallets) and discovery cooldown | M3 |
 | 8 | Node uptime: stays out of scope (recommended) or later milestone | Later |
 | 9 | RPC provider: public endpoint until spike S1 reports, then decide | M3 |
 | 10 | Admin user IDs and whether admin alerts go to a dedicated chat | M3 |
 
 Answered on 2026-11-30: the baseline lookback is allowed (AD-06), implementation `0xcFc9…41e7A` is approved now, and the old database is discarded.
+
+Provisionally answered on 2026-11-30 to start M2. These are the recommended defaults, chosen while the owner was unavailable; the owner may revise them:
+
+- **2, alert defaults:** stake threshold is 100 bps (1%) with no absolute floor. Users can set either an absolute amount in PROS or a bps value per subscription. Every alert type is enabled by default for watched validators and wallets: `validator_status`, `validator_stake`, `position_change` (effective or pending stake above threshold, a new withdrawal, a withdrawal becoming claimable) and `epoch_close`. Digest contents are as listed under [Evaluation](#evaluation-worker).
+- **3, `ValidatorReward` in the digest:** no. The digest shows only contract reads, in line with Decision 7.
+- **5, crash window:** resend. Rows in `sending` with an expired lease are retried (at-least-once).
+- **6, rediscovered pools:** added automatically and the user is notified through the outbox.

@@ -1,4 +1,5 @@
 .env
+.env.atlantic
 .venv/
 __pycache__/
 *.egg-info/

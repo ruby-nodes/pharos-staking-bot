@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,6 +15,7 @@ from pharos_chain.state import PositionRead, WalletRead, legacy_claimable, v5_cl
 from .render import (
     UNAVAILABLE,
     Html,
+    ago,
     as_of,
     esc,
     fmt_rate,
@@ -44,6 +45,12 @@ CLASS_TEXT = {
     "unavailable": "could not be read",
 }
 ADD_POOL_HINT = "Missing a pool? Add it manually: /addpool &lt;wallet&gt; &lt;pool_id&gt;"
+ALERT_LABELS = {
+    "epoch_close": "Epoch-close digest",
+    "validator_status": "Validator status",
+    "validator_stake": "Validator stake",
+    "position_change": "Wallet position changes",
+}
 
 
 @dataclass
@@ -163,6 +170,19 @@ def validator_view(row: dict[str, Any] | None, ref: int | None, ctx: ChainContex
         h("Pending withdraw stake: {}", _field(row, "pending_withdraw_stake", fmt_wei, ctx)),
         h("Endpoint: {}", untrusted(row.get("endpoint") if row["availability"].get("endpoint") == "ok" else None, 80)),
     ]
+    return join(lines)
+
+
+def delegators_view(pool_id: bytes, stakes: list[tuple[str, Result]], block: int, block_time: datetime,
+                    start: int, total: int) -> Html:
+    lines = [h("<b>Delegators</b> for <code>{}</code>", full_hex(pool_id)), as_of(block, block_time)]
+    if not stakes:
+        lines.append(Html("The contract lists no delegators for this pool."))
+    else:
+        lines.append(h("Effective stake · showing {}–{} of {} listed", start + 1, start + len(stakes), total))
+        lines.extend(h("<code>{}</code> — {}", address, fmt_wei(stake.value) if isinstance(stake, Ok) else UNAVAILABLE)
+                     for address, stake in stakes)
+    lines.append(Html("The contract list may include zero-stake or withdrawal-only addresses."))
     return join(lines)
 
 
@@ -311,11 +331,11 @@ def discovery_view(result: DiscoveryResult, block_time: datetime | None, ctx: Ch
 
 
 def status_view(ctx: ChainContext, cursor: dict[str, Any] | None, baseline: dict[str, Any] | None, bot_breaker: str,
-                gate_impl: bytes | None, now: datetime | None = None) -> Html:
+                gate_impl: bytes | None, now: datetime | None = None, *, title: str = "Status") -> Html:
     now = now or datetime.now(UTC)
     w = ctx.worker or {}
     d = w.get("details") or {}
-    lines = [Html("<b>Status</b>")]
+    lines = [h("<b>{}</b>", title)]
     lines.append(h("Indexed block: {}", f"{cursor['last_block']:,} · {fmt_time(cursor['block_timestamp'])}" if cursor else UNAVAILABLE))
     lines.append(h("Chain head: {} · finalized: {}", d.get("head") or UNAVAILABLE, d.get("finalized") or UNAVAILABLE))
     lines.append(h("Lag: {}", f"{d['lag_blocks']} blocks" if d.get("lag_blocks") is not None else UNAVAILABLE))
@@ -330,4 +350,41 @@ def status_view(ctx: ChainContext, cursor: dict[str, Any] | None, baseline: dict
     lines.append(h("Unknown events stored: {}", d.get("unknown_events", UNAVAILABLE)))
     if baseline:
         lines.append(h("Baseline: block {} — nothing before it is indexed.", f"{baseline['block_number']:,}"))
+    return join(lines)
+
+
+def admin_status_view(ctx: ChainContext, cursor: dict[str, Any] | None, baseline: dict[str, Any] | None,
+                      bot_breaker: str, gate_impl: bytes | None, backlog: int, oldest: datetime | None) -> Html:
+    now = datetime.now(UTC)
+    worker = ctx.worker.get("details") or {}
+    if worker.get("state") == "rpc_unavailable":
+        ctx = replace(ctx, stale=True)
+    return join([
+        status_view(ctx, cursor, baseline, bot_breaker, gate_impl, now, title="Admin status"),
+        h("Worker RPC requests: {} · rate-limited: {}", worker.get("rpc_requests", UNAVAILABLE),
+          worker.get("rpc_rate_limited", UNAVAILABLE)),
+        h("Outbox backlog: {} (pending, retry, sending)", f"{backlog:,}"),
+        h("Oldest outstanding: {}", f"{fmt_time(oldest)} ({ago(oldest, now)})" if oldest else "none"),
+    ])
+
+
+def alerts_view(rows: list[dict[str, Any]], start: int, total: int, default_bps: int) -> Html:
+    lines = [Html("<b>Alerts</b>"), Html("Alerts apply to validators and wallets you track.")]
+    for i, row in enumerate(rows, start + 1):
+        kind = row["alert_type"]
+        scope = ""
+        if row["scope_type"] == "pool":
+            scope = f" — validator #{row['ref']}" if row["ref"] is not None else f" — pool {short_hex(row['scope_id'])}"
+        elif row["scope_type"] == "wallet":
+            address = short_hex(row["scope_id"])
+            scope = f" — {row['label']} ({address})" if row["label"] else f" — {address}"
+        threshold = ""
+        if kind in ("validator_stake", "position_change"):
+            if row["abs_wei"] is not None:
+                threshold = " · " + fmt_wei(int(row["abs_wei"]), max_frac=18)
+            else:
+                threshold = f" · {row['bps'] if row['bps'] is not None else default_bps} bps"
+        lines.append(h("{}. {}{}: <b>{}</b>{}", i, ALERT_LABELS[kind], scope,
+                       "on" if row["enabled"] else "off", threshold))
+    lines.append(h("Showing {}–{} of {}.", start + 1, start + len(rows), total))
     return join(lines)

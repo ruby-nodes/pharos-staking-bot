@@ -3,42 +3,50 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from secrets import token_hex
 from typing import Any
 
 from eth_utils import to_checksum_address
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
-from telegram.constants import ChatType, ParseMode
+from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
+from telegram.constants import ChatMemberStatus, ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
     TypeHandler,
     filters,
 )
 
 from pharos_chain.results import Unavailable
 from pharos_common.logs import hash_user_id
+from pharos_store.rows import ts
 
 from . import views
 from .render import Html, esc, h, join, paginate
-from .service import BotService, UserError, parse_address, parse_label, parse_pool_id
+from .service import THRESHOLD_ALERTS, BotService, DelegatorList, UserError, parse_address, parse_label, parse_pool_id
 
 log = logging.getLogger(__name__)
 
 PER_PAGE = 20
-CALLBACK_RE = re.compile(r"^(vl|v|r|w\+|w-):(\d{1,9})$")
+ALERTS_PER_PAGE = 8
+CALLBACK_RE = re.compile(r"(vl|v|r|w\+|w-|ap):([0-9]{1,9})")
+ALERT_CALLBACK_RE = re.compile(r"(at|ae):([0-9]{1,19})")
+DELEGATORS_CALLBACK_RE = re.compile(r"dp:([0-9a-f]{16}):([0-9]{1,9})")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 START_TEXT = Html(
-    "<b>Pharos Staking Bot</b> (mainnet, read-only)\n\n"
     "Track validators and wallets on Pharos native staking. Values come from direct contract reads "
     "and always show the block they were read at.\n\n"
     "/validators — browse or search validators\n"
     "/validator &lt;number, pool id or name&gt; — validator details\n"
+    "/delegators &lt;number, pool id or name&gt; — listed delegators and effective stake\n"
     "/watch, /unwatch — validator watchlist\n"
+    "/alerts — configure alert toggles and stake thresholds\n"
     "/wallet add &lt;address&gt; [label] — track a wallet and discover its positions\n"
     "/positions [wallet] — stake, pending stake, rewards and withdrawals\n"
     "/addpool &lt;wallet&gt; &lt;pool id&gt; — add a pool discovery missed\n"
@@ -71,10 +79,17 @@ HELP_TEXT = Html(
 )
 
 
+def start_text(chain_id: int) -> Html:
+    network = {1672: "mainnet", 688689: "Atlantic testnet"}.get(chain_id, f"chain ID {chain_id}")
+    return h("<b>Pharos Staking Bot</b> ({}, read-only)\n\n{}", network, START_TEXT)
+
+
 def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
     for row in rows:
         for _, data in row:
-            if len(data.encode()) > 64 or not CALLBACK_RE.match(data):
+            if len(data.encode()) > 64 or not any(p.fullmatch(data) for p in (
+                CALLBACK_RE, ALERT_CALLBACK_RE, DELEGATORS_CALLBACK_RE,
+            )):
                 raise ValueError("invalid callback data")
     return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in row] for row in rows])
 
@@ -120,6 +135,9 @@ class BotHandlers:
             uid = update.effective_user.id if update.effective_user else None
             log.info("command", extra={"command": name, "user": hash_user_id(uid)})
             try:
+                if self.own_private_chat(update):
+                    # Any private interaction shows that the user can receive messages again.
+                    await self.svc.set_blocked(self.uid(update), False)
                 await fn(update, context)
             except UserError as exc:
                 await send(update, esc(str(exc)))
@@ -136,20 +154,43 @@ class BotHandlers:
             ("start", self.start), ("help", self.help), ("validators", self.validators), ("validator", self.validator),
             ("epoch", self.epoch), ("watch", self.watch), ("unwatch", self.unwatch), ("wallet", self.wallet),
             ("positions", self.positions), ("addpool", self.addpool), ("status", self.status), ("stop", self.stop),
+            ("alerts", self.alerts), ("delegators", self.delegators), ("admin", self.admin),
         ]:
             app.add_handler(CommandHandler(name, self.wrap(name, fn), filters=private))
         app.add_handler(CallbackQueryHandler(self.wrap("callback", self.callback)))
+        app.add_handler(MessageHandler(private & filters.TEXT & filters.REPLY & ~filters.COMMAND,
+                                       self.wrap("alert_reply", self.alert_reply)))
+        app.add_handler(ChatMemberHandler(self.my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+
+    async def my_chat_member(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Track blocks and unblocks of the bot in private chats; the chat ID equals the user ID there."""
+        change = update.my_chat_member
+        if change is None or change.chat.type != ChatType.PRIVATE:
+            return
+        status = change.new_chat_member.status
+        if status not in (ChatMemberStatus.BANNED, ChatMemberStatus.MEMBER):
+            return
+        log.info("bot membership", extra={"status": status, "user": hash_user_id(change.chat.id)})
+        try:
+            await self.svc.set_blocked(change.chat.id, status == ChatMemberStatus.BANNED)
+        except Exception:
+            log.exception("membership update failed", extra={"user": hash_user_id(change.chat.id)})
 
     @staticmethod
     def uid(update: Update) -> int:
         assert update.effective_user is not None
         return update.effective_user.id
 
+    @staticmethod
+    def own_private_chat(update: Update) -> bool:
+        chat, user = update.effective_chat, update.effective_user
+        return chat is not None and user is not None and chat.type == ChatType.PRIVATE and chat.id == user.id
+
     # ------------------------------------------------------------ commands
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self.svc.ensure_user(self.uid(update))
-        await send(update, START_TEXT)
+        await send(update, start_text(self.svc.settings.chain_id))
 
     async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await send(update, HELP_TEXT)
@@ -203,6 +244,45 @@ class BotHandlers:
             return
         markup = keyboard([[("🔄 Refresh", f"r:{ref}"), ("👁 Watch", f"w+:{ref}")]])
         await send(update, views.validator_view(row, ref, ctx), markup)
+
+    async def delegators(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.own_private_chat(update):
+            return
+        arg = " ".join(context.args or []).strip()
+        if not arg:
+            raise UserError("Usage: /delegators <number, pool id or name>")
+        if context.user_data is not None:
+            context.user_data.pop("delegators_page", None)
+        match = await self._resolve_one(update, arg)
+        if match is None:
+            return
+        listing = await self.svc.delegators(match["pool_id"])
+        if isinstance(listing, Unavailable):
+            await send(update, h("Delegator list unavailable ({}).", listing.detail) if listing.kind == "gate_closed"
+                       else Html("Delegator list unavailable. Try again later."))
+            return
+        token = token_hex(8)
+        if context.user_data is not None:
+            context.user_data["delegators_page"] = (self.uid(update), token, listing)
+        await self._delegators_page(update, listing, token, 0)
+
+    async def _delegators_page(self, update: Update, listing: DelegatorList, token: str, page: int) -> None:
+        start = page * PER_PAGE
+        total = len(listing.addresses)
+        if page > 0 and start >= total:
+            return
+        stakes = await self.svc.delegator_stakes(listing, start, PER_PAGE)
+        if isinstance(stakes, Unavailable):
+            await send(update, h("Delegator stakes unavailable ({}).", stakes.detail or stakes.kind))
+            return
+        nav = []
+        if page > 0:
+            nav.append(("‹ Prev", f"dp:{token}:{page - 1}"))
+        if start + PER_PAGE < total:
+            nav.append(("Next ›", f"dp:{token}:{page + 1}"))
+        body = views.delegators_view(listing.pool_id, stakes, listing.header.number, ts(listing.header.timestamp),
+                                     start, total)
+        await send(update, body, keyboard([nav]) if nav else None)
 
     async def epoch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         from pharos_store import repo
@@ -342,11 +422,83 @@ class BotHandlers:
         cur, base, impl = await self.svc.status_data()
         await send(update, views.status_view(ctx, cur, base, self.svc.reader.rpc.breaker.state, impl))
 
+    async def admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.own_private_chat(update):
+            return
+        if context.args != ["status"]:
+            raise UserError("Usage: /admin status")
+        backlog, oldest = await self.svc.admin_outbox_status(self.uid(update))
+        ctx = await self.svc.context()
+        cur, base, impl = await self.svc.status_data()
+        await send(update, views.admin_status_view(ctx, cur, base, self.svc.reader.rpc.breaker.state, impl, backlog, oldest))
+
+    async def alerts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.own_private_chat(update):
+            return
+        if context.user_data is not None:
+            context.user_data.pop("alert_reply", None)
+        await self._alerts_page(update, self.uid(update), 0)
+
+    async def _alerts_page(self, update: Update, uid: int, page: int, selected: int | None = None) -> None:
+        rows = await self.svc.alerts(uid)
+        if selected is not None:
+            page = next((i // ALERTS_PER_PAGE for i, r in enumerate(rows) if r["id"] == selected), 0)
+        page = min(page, (len(rows) - 1) // ALERTS_PER_PAGE)
+        start = page * ALERTS_PER_PAGE
+        shown = rows[start : start + ALERTS_PER_PAGE]
+        buttons = []
+        for i, row in enumerate(shown, start + 1):
+            controls = [(f"{i}. Toggle", f"at:{row['id']}")]
+            if row["alert_type"] in THRESHOLD_ALERTS:
+                controls.append((f"{i}. Set threshold", f"ae:{row['id']}"))
+            buttons.append(controls)
+        nav = []
+        if page > 0:
+            nav.append(("‹ Prev", f"ap:{page - 1}"))
+        if start + ALERTS_PER_PAGE < len(rows):
+            nav.append(("Next ›", f"ap:{page + 1}"))
+        if nav:
+            buttons.append(nav)
+        await send(update, views.alerts_view(shown, start, len(rows), self.svc.settings.alert_default_bps), keyboard(buttons))
+
+    async def _alert_action(self, update: Update, context: ContextTypes.DEFAULT_TYPE, action: str, sub_id: int) -> None:
+        uid = self.uid(update)
+        if action == "at":
+            if not await self.svc.toggle_alert(uid, sub_id):
+                raise UserError("This alert is no longer available to you.")
+            await self._alerts_page(update, uid, 0, selected=sub_id)
+        elif context.user_data is not None:
+            if not await self.svc.alert_threshold_editable(uid, sub_id):
+                raise UserError("This alert threshold is no longer available to you.")
+            prompt = await update.effective_chat.send_message(
+                "Reply to this message with a threshold, e.g. 12.5 PROS or 100 bps (1%).",
+                reply_markup=ForceReply(),
+            )
+            context.user_data["alert_reply"] = (uid, sub_id, prompt.message_id)
+
+    async def alert_reply(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.own_private_chat(update) or context.user_data is None:
+            return
+        message = update.effective_message
+        pending = context.user_data.get("alert_reply")
+        if not pending or message is None or message.reply_to_message is None or message.text is None:
+            return
+        uid, sub_id, message_id = pending
+        if uid != self.uid(update) or message.reply_to_message.message_id != message_id:
+            return
+        saved = await self.svc.set_alert_threshold(uid, sub_id, message.text)
+        context.user_data.pop("alert_reply", None)
+        if not saved:
+            raise UserError("This alert threshold is no longer available to you.")
+        await send(update, Html("Alert threshold saved."))
+        await self._alerts_page(update, uid, 0, selected=sub_id)
+
     async def stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self.svc.delete_user(self.uid(update))
         if context.user_data is not None:
             context.user_data.clear()
-        await send(update, Html("All your data (watchlist, wallets, manual pools) has been deleted. Send /start to begin again."))
+        await send(update, Html("Your watchlist, wallets, manual pools and alert preferences have been deleted. "
+                                "Send /start to begin again."))
 
     # ------------------------------------------------------------ callbacks
 
@@ -354,12 +506,31 @@ class BotHandlers:
         q = update.callback_query
         if q is None:
             return
-        m = CALLBACK_RE.match(q.data or "")
         await q.answer()
-        if m is None or update.effective_chat is None or update.effective_chat.type != ChatType.PRIVATE:
+        if not self.own_private_chat(update):
+            return
+        data = q.data if isinstance(q.data, str) else ""
+        delegators = DELEGATORS_CALLBACK_RE.fullmatch(data)
+        if delegators:
+            pending = context.user_data.get("delegators_page") if context.user_data is not None else None
+            if not pending or pending[:2] != (self.uid(update), delegators[1]):
+                raise UserError("This page has expired. Reopen /delegators.")
+            await self._delegators_page(update, pending[2], delegators[1], int(delegators[2]))
+            return
+        alert = ALERT_CALLBACK_RE.fullmatch(data)
+        if alert:
+            sub_id = int(alert[2])
+            if 0 < sub_id < 2**63:
+                await self._alert_action(update, context, alert[1], sub_id)
+            return
+        m = CALLBACK_RE.fullmatch(data)
+        if m is None:
             return
         kind, num = m.group(1), int(m.group(2))
         uid = self.uid(update)
+        if kind == "ap":
+            await self._alerts_page(update, uid, num)
+            return
         if kind == "vl":
             query = context.user_data.get("vq") if context.user_data is not None else None
             await self._validators_page(update, query, num)

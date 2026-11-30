@@ -18,7 +18,7 @@ services:
     build: .
     restart: unless-stopped
     command: ["python", "-m", "pharos_worker"]
-    env_file: .env
+    env_file: ${PHAROS_ENV_FILE:-.env}
     environment:
       DATABASE_URL: postgresql+asyncpg://pharos:${POSTGRES_PASSWORD}@postgres:5432/pharos
     depends_on:
@@ -35,7 +35,7 @@ services:
     build: .
     restart: unless-stopped
     command: ["python", "-m", "pharos_bot"]
-    env_file: .env
+    env_file: ${PHAROS_ENV_FILE:-.env}
     environment:
       DATABASE_URL: postgresql+asyncpg://pharos:${POSTGRES_PASSWORD}@postgres:5432/pharos
     depends_on:

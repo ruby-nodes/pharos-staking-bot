@@ -14,10 +14,30 @@ from pharos_common.settings import load_settings
 from pharos_store.db import make_engine, upgrade_head
 
 from .handlers import BotHandlers
+from .outbox import OutboxSender
 from .service import BotService
 
 log = logging.getLogger("pharos_bot")
 HEARTBEAT_S = 30
+
+
+async def beat(service: BotService, sender: asyncio.Task[None]) -> None:
+    """Refresh the bot heartbeat while the outbox sender runs.
+
+    The health check reads only heartbeat freshness. Once the sender has finished, record one failed
+    beat for diagnostics and then stop, so the heartbeat goes stale and the bot reports unhealthy.
+    """
+    while not sender.done():
+        try:
+            await service.heartbeat(True)
+        except Exception:
+            log.exception("bot heartbeat failed")
+        await asyncio.sleep(HEARTBEAT_S)
+    log.critical("outbox sender stopped; withholding bot heartbeat")
+    try:
+        await service.heartbeat(False, "outbox_sender_stopped")
+    except Exception:
+        log.exception("bot heartbeat failed")
 
 
 def main() -> None:
@@ -36,27 +56,30 @@ def main() -> None:
     service = BotService(engine, reader, settings)
     tasks: list[asyncio.Task[None]] = []
 
-    async def beat() -> None:
-        while True:
-            try:
-                await service.heartbeat(True)
-            except Exception:
-                log.exception("bot heartbeat failed")
-            await asyncio.sleep(HEARTBEAT_S)
-
     async def post_init(app: Application) -> None:
-        tasks.append(asyncio.create_task(beat()))
+        sender = asyncio.create_task(OutboxSender(engine, app.bot, settings).run())
+        tasks.append(sender)
+        tasks.append(asyncio.create_task(beat(service, sender)))
         log.info("bot started")
 
-    async def post_shutdown(app: Application) -> None:
+    async def post_stop(app: Application) -> None:
         for t in tasks:
             t.cancel()
+        while tasks:
             with contextlib.suppress(asyncio.CancelledError):
-                await t
-        await reader.rpc.aclose()
-        await engine.dispose()
+                await tasks.pop()
 
-    app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
+    async def post_shutdown(app: Application) -> None:
+        try:
+            await post_stop(app)
+        finally:
+            await reader.rpc.aclose()
+            await engine.dispose()
+
+    app = (
+        Application.builder().token(token).post_init(post_init).post_stop(post_stop)
+        .post_shutdown(post_shutdown).build()
+    )
     BotHandlers(service).register(app)
     app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.MY_CHAT_MEMBER])
 

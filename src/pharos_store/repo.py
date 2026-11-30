@@ -295,7 +295,7 @@ async def mark_dirty(conn: AsyncConnection, scope: str, ids: Iterable[bytes], bl
 
 
 async def get_dirty(conn: AsyncConnection) -> dict[str, set[bytes]]:
-    out: dict[str, set[bytes]] = {"pool": set(), "wallet": set(), "position": set(), "global": set()}
+    out: dict[str, set[bytes]] = {"pool": set(), "wallet": set(), "position": set(), "global": set(), "discovery": set()}
     for r in (await conn.execute(select(m.dirty_entity.c.scope, m.dirty_entity.c.entity_id))).all():
         out[r.scope].add(r.entity_id)
     return out
@@ -381,6 +381,11 @@ async def write_position_snapshot(conn: AsyncConnection, row: dict[str, Any]) ->
     return await _write_snapshot(conn, m.position_snapshot, ("address", "pool_id"), row, POSITION_COMPARE, "position", sid)
 
 
+async def has_position_snapshot(conn: AsyncConnection, address: bytes, pool_id: bytes) -> bool:
+    ps = m.position_snapshot.c
+    return (await conn.execute(select(ps.address).where(ps.address == address, ps.pool_id == pool_id))).first() is not None
+
+
 async def set_global_heads(conn: AsyncConnection, head: int | None, finalized: int | None) -> None:
     await conn.execute(update(m.global_snapshot).values(head_block=head, finalized_block=finalized))
 
@@ -450,9 +455,14 @@ async def record_claimed_v5(conn: AsyncConnection, pool_id: bytes, address: byte
 
 
 async def sync_withdrawals(
-    conn: AsyncConnection, kind: str, pool_id: bytes, address: bytes, current: dict[int, dict[str, Any]], block: int
+    conn: AsyncConnection, kind: str, pool_id: bytes, address: bytes, current: dict[int, dict[str, Any]], block: int,
+    *, baseline: bool = False,
 ) -> list[dict[str, Any]]:
-    """Reconcile active requests of one kind for a position against a read at `block`. Returns state-change rows."""
+    """Reconcile active requests of one kind for a position against a read at `block`. Returns state-change rows.
+
+    On a baseline (the first reconcile of the position) requests that already existed are stored without
+    a `withdrawal_new` change.
+    """
     w = m.withdrawal_request
     rows = (
         await conn.execute(
@@ -469,9 +479,11 @@ async def sync_withdrawals(
                 insert(w).values(kind=kind, pool_id=pool_id, address=address, request_id=rid, status="active",
                                  first_seen_block=block, last_seen_block=block, **vals)
             )
-            changes.append({"change_key": f"withdrawal:{sid}:{kind}:{rid}:new:{block}", "scope": "withdrawal",
-                            "scope_id": sid, "kind": "withdrawal_new", "old_value": None,
-                            "new_value": {"v": json_value({"request_id": rid, **vals})}, "from_block": None, "to_block": block})
+            if not baseline:
+                changes.append({"change_key": f"withdrawal:{sid}:{kind}:{rid}:new:{block}", "scope": "withdrawal",
+                                "scope_id": sid, "kind": "withdrawal_new", "old_value": None,
+                                "new_value": {"v": json_value({"request_id": rid, **vals})}, "from_block": None,
+                                "to_block": block})
         elif r["last_seen_block"] <= block:
             await conn.execute(update(w).where(w.c.id == r["id"]).values(last_seen_block=block, **vals))
     for rid, r in stored.items():

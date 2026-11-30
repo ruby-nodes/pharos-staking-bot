@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pharos_bot.handlers import CALLBACK_RE, HELP_TEXT, keyboard, private_only
+from pharos_bot.handlers import CALLBACK_RE, HELP_TEXT, keyboard, private_only, start_text
 from pharos_bot.render import Html, as_of, esc, fmt_rate, fmt_wei, h, paginate, untrusted
 from pharos_bot.service import UserError, parse_address, parse_label, parse_pool_id
 from pharos_bot.views import ChainContext, validator_view
@@ -88,6 +88,13 @@ def test_input_parsers() -> None:
 def test_help_states_unverified_source_and_uptime() -> None:
     assert "not node uptime" in HELP_TEXT
     assert "source is unverified" in HELP_TEXT
+
+
+@pytest.mark.parametrize(("chain_id", "label"), [(1672, "mainnet"), (688689, "Atlantic testnet"), (123, "chain ID 123")])
+def test_start_labels_configured_network(chain_id: int, label: str) -> None:
+    message = start_text(chain_id)
+    assert f"({label}, read-only)" in message
+    assert "/validator &lt;number" in message
 
 
 def test_validator_view_unavailable_fields_never_zero() -> None:

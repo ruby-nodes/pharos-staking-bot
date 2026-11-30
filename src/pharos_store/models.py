@@ -338,6 +338,7 @@ withdrawal_request = Table(
     Column("first_seen_block", BigInteger, nullable=False),
     Column("last_seen_block", BigInteger, nullable=False),
     Column("closed_block", BigInteger),
+    Column("claimable", Boolean),
     CheckConstraint("kind IN ('v5','legacy')", name="kind_valid"),
     CheckConstraint("status IN ('active','claimed','disappeared')", name="status_valid"),
     *nonneg("withdrawal_request", "request_id", "amount", "principal_amount", "reward_amount"),
@@ -377,7 +378,7 @@ dirty_entity = Table(
     Column("entity_id", LargeBinary, nullable=False),
     Column("since_block", BigInteger, nullable=False),
     PrimaryKeyConstraint("scope", "entity_id"),
-    CheckConstraint("scope IN ('pool','wallet','position','global')", name="scope_valid"),
+    CheckConstraint("scope IN ('pool','wallet','position','global','discovery')", name="scope_valid"),
 )
 
 component_heartbeat = Table(
@@ -465,8 +466,13 @@ alert_subscription = Table(
     Column("enabled", Boolean, nullable=False, server_default=text("true")),
     wei("abs_wei"),
     Column("bps", Integer),
+    Column("id", BigInteger, Identity(), nullable=False, unique=True),
     PrimaryKeyConstraint("user_id", "scope_type", "scope_id", "alert_type"),
     CheckConstraint("bps IS NULL OR bps >= 0", name="bps_nonneg"),
+    CheckConstraint("scope_type IN ('pool','wallet','user')", name="scope_type_valid"),
+    CheckConstraint(
+        "alert_type IN ('validator_status','validator_stake','position_change','epoch_close')", name="alert_type_valid"
+    ),
     *nonneg("alert_subscription", "abs_wei"),
 )
 
@@ -498,10 +504,26 @@ notification_outbox = Table(
     Column("last_error", Text),
     Column("telegram_message_id", BigInteger),
     TS(name="sent_at"),
+    Column("plain_only", Boolean, nullable=False, server_default=text("false")),
     CheckConstraint(
         "status IN ('pending','sending','sent','retry','dead','suppressed','uncertain')", name="status_valid"
     ),
     Index("ix_notification_outbox_ready", "not_before", postgresql_where=text("status IN ('pending','retry')")),
+    Index("ix_notification_outbox_lease", "lease_until", postgresql_where=text("status = 'sending'")),
+)
+
+# ---------------------------------------------------------------- alert pipeline (worker)
+
+epoch_digest = Table(
+    "epoch_digest",
+    metadata,
+    Column("epoch_number", BigInteger, primary_key=True),
+    Column("boundary_block", BigInteger),
+    Column("status", Text, nullable=False),
+    Column("recipients", Integer, nullable=False, server_default=text("0")),
+    Column("detail", Text),
+    TS(name="decided_at", nullable=False, server_default=now()),
+    CheckConstraint("status IN ('emitted','superseded','skipped')", name="status_valid"),
 )
 
 CHAIN_TABLES = (

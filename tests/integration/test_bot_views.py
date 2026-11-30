@@ -129,6 +129,12 @@ async def test_discovery_and_positions_with_healthy_rpc(db_url: str) -> None:
     wr = result.wallet
     assert wr is not None and wr.positions[P1].is_owner
     # pending-only position of W1 in P2 became effective at epoch 101
+    wallet_links = select(m.wallet_pool_link.c.pool_id, m.wallet_pool_link.c.source).where(
+        m.wallet_pool_link.c.address == addr_bytes(W1),
+    )
+    async with svc.engine.connect() as conn:
+        worker_links = {(pool, source) for pool, source in await conn.execute(wallet_links)
+                        if source.startswith("worker:")}
     res = await svc.run_discovery(UID, addr_bytes(W1))
     assert res[0].found == {P1: "active", P2: "active", P3: "withdrawal_only"}
     assert P3 in res[0].sources["s3"].pools and P3 not in res[0].sources["s5"].pools  # legacy-only: probe misses it
@@ -136,9 +142,9 @@ async def test_discovery_and_positions_with_healthy_rpc(db_url: str) -> None:
     assert "Legacy request 0: 4 PROS, unlock epoch 101 — claimable" in text
     assert "legacy requests must be claimed before new V5 withdrawals" in text
     async with svc.engine.connect() as conn:
-        links = (await conn.execute(select(m.wallet_pool_link.c.source).where(
-            m.wallet_pool_link.c.address == addr_bytes(W1)))).scalars().all()
-    assert "bot:s5" in links and all(s.startswith("bot:") for s in links)
+        links = set((await conn.execute(wallet_links)).tuples())
+    assert any(source == "bot:s5" for _, source in links)
+    assert worker_links and worker_links == {(pool, source) for pool, source in links if source.startswith("worker:")}
     await svc.delete_user(UID)
     async with svc.engine.connect() as conn:
         assert (await conn.execute(select(m.tg_user).where(m.tg_user.c.user_id == UID))).first() is None

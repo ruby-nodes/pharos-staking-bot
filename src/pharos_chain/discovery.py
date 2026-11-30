@@ -45,6 +45,8 @@ class DiscoveryResult:
     wallet: WalletRead | None
     classifications: dict[bytes, str]
     probed_pools: int = 0
+    impl_changed: bool = False
+    implementation: str | None = None
 
     @property
     def any_ok(self) -> bool:
@@ -103,6 +105,8 @@ async def discover(
         ]
     batch = await reader.read_many(calls, block, expected_impl)
     block = batch.block
+    impl_changed = batch.impl_changed
+    implementation = batch.implementation
     s1_res, s2_res, s3_res = batch.results[:3]
     sources: dict[str, SourceOutcome] = {}
 
@@ -118,6 +122,11 @@ async def discover(
             cursor = page.next_cursor
             nb = await reader.read_many([reader.call("getUserActiveWithdrawalPoolsV5", address, cursor, V5_PAGE_SIZE)], block, expected_impl)
             res = nb.results[0]
+            if nb.impl_changed:
+                impl_changed = True
+                implementation = nb.implementation
+                s2_final = Unavailable("gate_closed", "implementation changed")
+                break
             if not isinstance(res, Ok) or nb.block != block:
                 s2_final = res if not isinstance(res, Ok) else Unavailable("header_not_found", "block moved")
                 break
@@ -166,10 +175,17 @@ async def discover(
 
     wallet: WalletRead | None = None
     classifications: dict[bytes, str] = {}
-    if candidates and not batch.impl_changed:
+    if candidates and not impl_changed:
         wallet = await read_positions(reader, address, candidates, block, expected_impl or batch.implementation, owner_pools)
-        for pid, pos in wallet.positions.items():
-            classifications[pid] = pos.classification()
+        if wallet.impl_changed:
+            impl_changed = True
+            implementation = wallet.implementation
+            wallet = None
+            classifications = {pid: "unavailable" for pid in candidates}
+        else:
+            for pid, pos in wallet.positions.items():
+                classifications[pid] = pos.classification()
     elif candidates:
         classifications = {pid: "unavailable" for pid in candidates}
-    return DiscoveryResult(address, block, sources, candidates, wallet, classifications, probed_pools=len(registry))
+    return DiscoveryResult(address, block, sources, candidates, wallet, classifications,
+                           probed_pools=len(registry), impl_changed=impl_changed, implementation=implementation)

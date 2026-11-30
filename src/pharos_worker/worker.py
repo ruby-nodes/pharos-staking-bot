@@ -9,9 +9,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from eth_utils import to_checksum_address
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from pharos_chain.discovery import DiscoveryResult
 from pharos_chain.events import DecodedLog, decode_log
 from pharos_chain.reader import BlockHeader, ChainReader
 from pharos_chain.results import Ok, Unavailable
@@ -21,7 +22,10 @@ from pharos_store import models as m
 from pharos_store import repo
 from pharos_store.rows import addr_bytes, addr_str, global_row, pool_row, position_row, ts
 
+from .alerts import evaluate_changes, monitor_point, observe_withdrawals
+from .digest import EpochDigests, discover_for_digest, pending_boundaries
 from .gate import GateController
+from .rediscovery import queue_rediscovery, rediscover_wallet
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +67,7 @@ class WindowResult:
 class WorkerState:
     last_pool_sweep: float = 0.0
     last_position_sweep: float = 0.0
+    last_eval: float | None = None
     rescanned_epochs: set[int] = field(default_factory=set)
     head: int | None = None
     finalized: int | None = None
@@ -86,6 +91,7 @@ class Worker:
         self.clock = clock
         self.state = WorkerState()
         self.crash_hook = crash_hook or (lambda point: None)
+        self.digests = EpochDigests(engine, reader, settings.digest_max_wait_s, self._discover_digest_wallet)
 
     # ------------------------------------------------------------ helpers
 
@@ -284,6 +290,7 @@ class Worker:
 
     async def _apply_facts(self, conn: AsyncConnection, events: list[DecodedLog]) -> None:
         tracked = set(await repo.tracked_wallets(conn))
+        await queue_rediscovery(conn, self.reader.bundle, events, tracked)
         for ev in events:
             a, b = ev.args, ev.block_number
             name = ev.name
@@ -364,6 +371,17 @@ class Worker:
                 await repo.clear_dirty(conn, "pool", [p.pool_id for p in complete])
                 self._crash("reconcile:pools_before_commit")
 
+        untracked_discovery = dirty["discovery"] - tracked
+        if untracked_discovery:
+            async with self.engine.begin() as conn:
+                await repo.clear_dirty(conn, "discovery", untracked_discovery)
+        for address in sorted(dirty["discovery"] & tracked):
+            result = await rediscover_wallet(self.engine, self.reader, address, block, as_of, impl)
+            if result.impl_changed:
+                await self.handle_impl_change(result.implementation, block)
+                return False
+            dirty["wallet"].add(address)
+
         wallets: dict[bytes, set[bytes]] = {}
         for w in dirty["wallet"]:
             wallets.setdefault(w, set())
@@ -418,6 +436,8 @@ class Worker:
             if known["manual"]:
                 await repo.register_pools(conn, known["manual"], "manual", block)
             for pos in complete:
+                # Replay-safe: a rolled-back first write leaves no snapshot, so the retry is a baseline too.
+                baseline = not await repo.has_position_snapshot(conn, wallet, pos.pool_id)
                 if await repo.write_position_snapshot(conn, position_row(pos, as_of)) is None:
                     continue
                 v5 = {
@@ -425,13 +445,13 @@ class Worker:
                                    "reward_amount": r.result.value.reward_amount, "unlock_epoch": r.result.value.unlock_epoch}
                     for r in pos.v5_requests if r.result.value.exists
                 }
-                await repo.sync_withdrawals(conn, "v5", pos.pool_id, wallet, v5, block)
+                await observe_withdrawals(conn, pos, wallet, "v5", v5, baseline=baseline)
                 legacy = {
                     e.index: {"amount": e.amount, "principal_amount": e.principal_amount, "reward_amount": e.reward_amount,
                               "unlock_epoch": e.unlock_epoch}
                     for e in pos.legacy.value
                 }
-                await repo.sync_withdrawals(conn, "legacy", pos.pool_id, wallet, legacy, block)
+                await observe_withdrawals(conn, pos, wallet, "legacy", legacy, baseline=baseline)
             if len(complete) == len(wr.positions):
                 await repo.clear_dirty(conn, "wallet", [wallet])
                 await repo.clear_dirty(conn, "position", [k for k in dirty["position"] if k[:20] == wallet])
@@ -537,6 +557,40 @@ class Worker:
         if marked:
             await self.reconcile_dirty()
 
+    # ------------------------------------------------------------ monitoring
+
+    async def _discover_digest_wallet(
+        self, wallet: bytes, block: int, impl: str, registry: set[bytes],
+    ) -> DiscoveryResult:
+        """A rediscovery hook may reuse a result only when it was read at this exact boundary."""
+        return await discover_for_digest(self.engine, self.reader, wallet, block, impl, registry)
+
+    async def maybe_monitor(self) -> None:
+        now = self.clock()
+        last_eval = self.state.last_eval
+        due = last_eval is None or now - last_eval >= self.settings.eval_interval_s
+        async with self.engine.connect() as conn:
+            point = await monitor_point(conn)
+            if point is None:
+                return
+            boundaries = await pending_boundaries(conn, point.block)
+            if due:
+                s = m.state_change
+                due = (await conn.execute(select(s.c.id).where(~s.c.evaluated, s.c.to_block <= point.block)
+                                          .limit(1))).scalar_one_or_none() is not None
+        if not (due or boundaries) or not await point.is_unpaused(self.reader):
+            return
+        if due:
+            async with self.engine.begin() as conn:
+                if not await point.still_current(conn):
+                    return
+                evaluated = await evaluate_changes(conn, point.block, self.settings.alert_default_bps,
+                                                   lambda: self._crash("alerts:before_commit"))
+            if evaluated:
+                self.state.last_eval = now
+        for boundary in boundaries:
+            await self.digests.process(point, boundary, lambda: self._crash("digest:before_commit"))
+
     # ------------------------------------------------------------ integrity
 
     async def check_cursor_hash(self) -> None:
@@ -572,6 +626,7 @@ class Worker:
                 if not res.progressed:
                     break
             await self.maybe_sweep()
+            await self.maybe_monitor()
         except IntegrityHalt as exc:
             async with self.engine.begin() as conn:
                 await repo.halt(conn, str(exc))

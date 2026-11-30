@@ -270,6 +270,8 @@ async def read_positions(
     if req_calls and not impl_changed:
         b2 = await reader.read_many([c for _, _, c in req_calls], batch.block, expected_impl or implementation)
         impl_changed = b2.impl_changed
+        if impl_changed:
+            implementation = b2.implementation
         for (pid, rid, _), res in zip(req_calls, b2.results):
             if b2.block != batch.block:
                 res = Unavailable("header_not_found", "block moved")
