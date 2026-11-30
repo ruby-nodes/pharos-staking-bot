@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pharos-staking-telegram-bot"
+version = "0.2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27,<1",
+    "eth-abi>=5.0,<6",
+    "eth-utils>=4.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.7",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "asyncpg>=0.29",
+    "alembic>=1.13",
+    "python-telegram-bot==21.*",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+pharos-worker = "pharos_worker.main:main"
+pharos-bot = "pharos_bot.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["src", "tests", "."]
+markers = [
+    "live: opt-in tests against the public Pharos mainnet RPC (run with --run-live)",
+    "integration: needs PostgreSQL 16 (TEST_DATABASE_URL or local binaries)",
+]

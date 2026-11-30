@@ -1,0 +1,81 @@
+"""Scenario chains used by integration tests."""
+
+from __future__ import annotations
+
+from fakechain import FakeChain, FakePool, FakePosition, address, pool_id
+
+E18 = 10**18
+P1, P2, P3 = pool_id(1), pool_id(2), pool_id(3)
+OWNER1, OWNER2, OWNER3 = address(101), address(102), address(103)
+W1, W2 = address(1), address(2)
+
+
+def scenario() -> FakeChain:
+    """Baseline at head 3000 (B0 = 2995 with lag 5), then events in later blocks."""
+    c = FakeChain(head=3000)
+    st = c.base
+    st.epoch = 100
+    st.pools = {
+        P1: FakePool(P1, "Alpha <b>node</b>", OWNER1, total_stake=1000 * E18, stake_snapshot=1000 * E18,
+                     delegators=[OWNER1, W1]),
+        P2: FakePool(P2, "Beta", OWNER2, total_stake=500 * E18, stake_snapshot=500 * E18, commission=800,
+                     pending_commission=(1000, 102), delegators=[OWNER2, W2]),
+        P3: FakePool(P3, "Gamma", OWNER3, total_stake=10 * E18, active=False, pending_exit=True, delegators=[OWNER3]),
+    }
+    st.positions = {
+        (P1, OWNER1): FakePosition(principal=900 * E18, stake=900 * E18, rewards=5 * E18),
+        (P1, W1): FakePosition(principal=100 * E18, stake=100 * E18, rewards=E18 // 3),
+        (P2, W1): FakePosition(pending_amount=7 * E18, activation_epoch=101, can_activate=False),
+        (P2, OWNER2): FakePosition(principal=500 * E18, stake=500 * E18, rewards=2 * E18),
+        (P2, W2): FakePosition(v5={0: (3 * E18, 2 * E18, E18, 103)}),
+        (P3, OWNER3): FakePosition(principal=10 * E18, stake=10 * E18),
+    }
+    st.legacy = {W1: [(W1, P3, 4 * E18, 101, 0, False, 4 * E18, 0)]}
+    c.add_log("EpochChange", 2500, epochNumber=100, blockNumber=2500, timestamp=c.base_ts + 2500,
+              totalStake=1510 * E18, activeValidators=[P1, P2])
+
+    def delegate(s):  # noqa: ANN001
+        s.positions[(P1, W1)].stake += 50 * E18
+        s.positions[(P1, W1)].principal += 50 * E18
+        s.pools[P1].total_stake += 50 * E18
+
+    c.mutate(3100, delegate)
+    c.add_log("StakeDelegated", 3100, delegator=W1, poolId=P1, amount=50 * E18, effectiveEpoch=101)
+
+    def epoch_change(s):  # noqa: ANN001
+        s.epoch = 101
+        s.positions[(P2, W1)].can_activate = True
+        s.positions[(P1, W1)].rewards += E18
+        s.pools[P1].stake_snapshot = s.pools[P1].total_stake
+
+    c.mutate(3500, epoch_change)
+    c.add_log("EpochChange", 3500, epochNumber=101, blockNumber=3500, timestamp=c.base_ts + 3500,
+              totalStake=1560 * E18, activeValidators=[P1, P2])
+    c.add_log("ValidatorReward", 3500, poolId=P1, owner=OWNER1, epochNumber=101, blockNumber=3500,
+              baseReward=4 * E18, feeReward=E18, totalReward=5 * E18)
+
+    def queue(s):  # noqa: ANN001
+        s.positions[(P1, W1)].stake -= 20 * E18
+        s.positions[(P1, W1)].principal -= 20 * E18
+        s.positions[(P1, W1)].v5[0] = (20 * E18, 20 * E18, 0, 104)
+        s.pools[P1].total_stake -= 20 * E18
+
+    c.mutate(4200, queue)
+    c.add_log("StakeUndelegated", 4200, delegator=W1, poolId=P1, amount=20 * E18, unlockEpoch=104)
+    c.add_log("WithdrawalQueuedV5", 4200, user=W1, poolId=P1, requestId=0, stakeAmount=20 * E18, amount=20 * E18,
+              principalAmount=20 * E18, rewardAmount=0, unlockEpoch=104)
+
+    def claim(s):  # noqa: ANN001
+        del s.positions[(P2, W2)].v5[0]
+
+    c.mutate(5200, claim)
+    c.add_log("WithdrawalClaimedV5", 5200, user=W2, poolId=P2, requestId=0, amount=3 * E18, principalAmount=2 * E18,
+              rewardAmount=E18, claimEpoch=103)
+
+    def commission(s):  # noqa: ANN001
+        s.pools[P2].commission = 1000
+        s.pools[P2].pending_commission = (0, 0)
+
+    c.mutate(5300, commission)
+    c.add_log("CommissionRateChanged", 5300, poolId=P2, oldRate=800, newRate=1000)
+    return c

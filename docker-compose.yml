@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pharos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: pharos
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pharos -d pharos"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "pharos_worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://pharos:${POSTGRES_PASSWORD}@postgres:5432/pharos
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "pharos_common.healthcheck", "worker"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 300s
+
+  bot:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "pharos_bot"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://pharos:${POSTGRES_PASSWORD}@postgres:5432/pharos
+    depends_on:
+      postgres:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-m", "pharos_common.healthcheck", "bot"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 120s
+
+volumes:
+  pgdata:

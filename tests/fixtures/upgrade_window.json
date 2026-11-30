@@ -1,0 +1,56 @@
+{
+ "from_block": 24449059,
+ "impl_after": "0xcfc9b0dcdEDABf2CEfE34D49661C93ae18041e7A",
+ "impl_before": "0x9C6791f6dc5BA11a3919D72b496eD059E4f81cF4",
+ "logs": [
+  {
+   "address": "0x4100000000000000000000000000000000000000",
+   "blockHash": "0x5afdfcf2d397f2aaa095071ea51b65541f732a648856177784ba31c1f9461eb5",
+   "blockNumber": "0x1751217",
+   "blockTimestamp": "0x6b0d4903",
+   "data": "0x",
+   "logIndex": "0x1",
+   "removed": false,
+   "topics": [
+    "0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b",
+    "0x000000000000000000000000cfc9b0dcdedabf2cefe34d49661c93ae18041e7a"
+   ],
+   "transactionHash": "0xc99806414bbe1dda76c968fbc11af70aa9eec81b74e3eaea69a5cbde53fc1580",
+   "transactionIndex": "0x0"
+  },
+  {
+   "address": "0x4100000000000000000000000000000000000000",
+   "blockHash": "0xff4dbb95bb93521b888d447b2cfeff84598d966da270c6794d5b2b08bc47151b",
+   "blockNumber": "0x17512d3",
+   "blockTimestamp": "0x6b0d49ae",
+   "data": "0x00000000000000000000000000000000000000000000004e6eeefe21153f43f7",
+   "logIndex": "0x1",
+   "removed": false,
+   "topics": [
+    "0xdfe866d7c08bef238dd5e4f60399e266a24c579cb669f3a39d012c99778ab1b4",
+    "0x00000000000000000000000038353cda840e21c41d42fffccc9a5c23e5940cc6",
+    "0xdedb01587a56f5d875297fb741138837716b701f9041d6bd902ff00cf37c131f"
+   ],
+   "transactionHash": "0x453fb01bd96e94313c7fd20119a94c49625a2f1b205fd651cd7fbf47aed88a57",
+   "transactionIndex": "0x0"
+  },
+  {
+   "address": "0x4100000000000000000000000000000000000000",
+   "blockHash": "0xff4dbb95bb93521b888d447b2cfeff84598d966da270c6794d5b2b08bc47151b",
+   "blockNumber": "0x17512d3",
+   "blockTimestamp": "0x6b0d49ae",
+   "data": "0x00000000000000000000000000000000000000000000004e6eeefe21153f43f7",
+   "logIndex": "0x2",
+   "removed": false,
+   "topics": [
+    "0x93f882567b72a6dd1bd65998211f195dedf4d3727c8673f7c49289b3f9d7deb4",
+    "0x00000000000000000000000038353cda840e21c41d42fffccc9a5c23e5940cc6",
+    "0x0000000000000000000000000000000000000000000000000000000000000001"
+   ],
+   "transactionHash": "0x453fb01bd96e94313c7fd20119a94c49625a2f1b205fd651cd7fbf47aed88a57",
+   "transactionIndex": "0x0"
+  }
+ ],
+ "to_block": 24450058,
+ "upgrade_block": 24449559
+}
