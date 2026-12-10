@@ -353,19 +353,45 @@ def status_view(ctx: ChainContext, cursor: dict[str, Any] | None, baseline: dict
     return join(lines)
 
 
+def _endpoints_line(endpoints: Any) -> str:
+    if not isinstance(endpoints, list) or not endpoints:
+        return UNAVAILABLE
+    # RPC URLs may contain API keys: show their position in RPC_URLS only.
+    return ", ".join(f"#{int(e.get('url', 0)) + 1} {e.get('breaker', UNAVAILABLE)}" for e in endpoints
+                     if isinstance(e, dict))
+
+
 def admin_status_view(ctx: ChainContext, cursor: dict[str, Any] | None, baseline: dict[str, Any] | None,
-                      bot_breaker: str, gate_impl: bytes | None, backlog: int, oldest: datetime | None) -> Html:
+                      bot_breaker: str, gate_impl: bytes | None, backlog: int, oldest: datetime | None,
+                      pending: list[dict[str, Any]] | None = None, decisions: list[dict[str, Any]] | None = None
+                      ) -> Html:
     now = datetime.now(UTC)
     worker = ctx.worker.get("details") or {}
     if worker.get("state") == "rpc_unavailable":
         ctx = replace(ctx, stale=True)
-    return join([
+    lines = [
         status_view(ctx, cursor, baseline, bot_breaker, gate_impl, now, title="Admin status"),
         h("Worker RPC requests: {} · rate-limited: {}", worker.get("rpc_requests", UNAVAILABLE),
           worker.get("rpc_rate_limited", UNAVAILABLE)),
+        h("Worker RPC URLs (by position, breaker): {}", _endpoints_line(worker.get("rpc_endpoints"))),
         h("Outbox backlog: {} (pending, retry, sending)", f"{backlog:,}"),
         h("Oldest outstanding: {}", f"{fmt_time(oldest)} ({ago(oldest, now)})" if oldest else "none"),
-    ])
+    ]
+    if pending is None:
+        return join(lines)
+    if not pending:
+        lines.append(Html("Pending implementations: none"))
+    for row in pending:
+        address = to_checksum_address(row["address"])
+        verdict = (row.get("conformance_report") or {}).get("verdict", "not probed")
+        first = row.get("first_seen_block")
+        lines.append(h("Pending implementation: <code>{}</code> · status {} · probe verdict {} · first seen at block {}",
+                       address, row["gate_status"], verdict, f"{first:,}" if first is not None else UNAVAILABLE))
+        lines.append(h("Approve: /approve_impl {} · Reject: /reject_impl {}", address, address))
+    for d in decisions or []:
+        lines.append(h("Recorded, waiting for the worker: {} <code>{}</code> ({})", d["decision"],
+                       to_checksum_address(d["address"]), fmt_time(d["created_at"])))
+    return join(lines)
 
 
 def alerts_view(rows: list[dict[str, Any]], start: int, total: int, default_bps: int) -> Html:

@@ -73,19 +73,21 @@ Entry: M1 exit criteria met; open decisions 2, 3, 5 and 6 in [architecture.md](.
 
 Goal: an operable service ready for beta and public use.
 
-Entry: M2 exit criteria met; spike S1 result available (and a provider decision if its rule triggered); open decisions 1, 4, 7, 9 and 10 answered.
+Entry: M2 exit criteria met; spike S1 result available (and a provider decision if its rule triggered); open decisions 1, 4, 7, 9 and 10 answered (done 2026-11-30, see [architecture.md](./architecture.md#open-decisions)).
+
+Status (2026-11-30): the code tasks are done and covered by tests. The security and privacy review, deployment documentation, rollout, the drills and the remaining entry criteria (M2 live six-epoch run, spike S1) are pending.
 
 ### Tasks
 
-- Admin approval workflow: `approve_impl` and `reject_impl`, replay from the upgrade block, and the chosen policy for delayed alerts.
-- Multiple RPC URLs with failover and circuit breaker.
-- Operator alerts to admins and optional Prometheus metrics.
-- Retention jobs for `chain_event`, outbox and state changes.
-- Backup and restore runbook with daily `pg_dump`.
-- Crash-injection tests at every transaction boundary.
-- Per-user caps and discovery cooldown.
-- Security and privacy review of Telegram-to-wallet data, input handling and admin commands; triage findings.
-- Deployment documentation and rollout: private beta with admins and invited users, then public.
+- Admin approval workflow: `/approve_impl` and `/reject_impl`, decisions persisted in the database, replay from the upgrade block, and Decision 4 for delayed alerts. (done)
+- Multiple RPC URLs with failover and a circuit breaker per URL. (done)
+- Operator alerts to admins and optional Prometheus metrics. (done)
+- Retention jobs for `chain_event`, outbox and state changes. (done)
+- Backup and restore runbook with daily `pg_dump` ([docs/runbook-backup.md](./docs/runbook-backup.md)). (done; a restore of a real deployment is still to be tested, exit criterion 3)
+- Crash-injection tests at every transaction boundary. (done)
+- Per-user caps and discovery cooldown. (done)
+- Security and privacy review of Telegram-to-wallet data, input handling and admin commands; triage findings. (pending)
+- Deployment documentation and rollout: private beta with admins and invited users, then public. (pending)
 
 ### Exit criteria
 

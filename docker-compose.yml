@@ -50,5 +50,30 @@ services:
       retries: 3
       start_period: 120s
 
+  # Daily pg_dump with rotation (docs/runbook-backup.md). Dumps go to the `backups` volume of this
+  # Compose project, or to a host directory if BACKUP_VOLUME is set to an absolute path.
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: pharos
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: pharos
+      BACKUP_DIR: /backups
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_INTERVAL_S: ${BACKUP_INTERVAL_S:-86400}
+    volumes:
+      - ${BACKUP_VOLUME:-backups}:/backups
+      - ./scripts/backup.sh:/usr/local/bin/pharos-backup.sh:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'while true; do /bin/sh /usr/local/bin/pharos-backup.sh || echo "pharos backup FAILED" >&2; sleep "$$BACKUP_INTERVAL_S"; done'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:
+  backups:

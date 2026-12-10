@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 
 from eth_utils import to_checksum_address
@@ -49,6 +49,7 @@ async def rediscover_wallet(
     block: int,
     block_time: datetime,
     implementation: str,
+    before_commit: Callable[[], None] = lambda: None,
 ) -> DiscoveryResult:
     async with engine.connect() as conn:
         registry = await repo.all_pool_ids(conn)
@@ -76,6 +77,7 @@ async def rediscover_wallet(
             await _persist_discovery(conn, address, result, block_time, [w.user_id for w in recipients if not w.blocked_at])
         if complete or not recipients:
             await repo.clear_dirty(conn, "discovery", [address])
+        before_commit()
     if not complete:
         log.warning("wallet rediscovery incomplete; leaving it queued", extra={"block": block})
     return result

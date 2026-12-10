@@ -14,6 +14,7 @@ from telegram import Message
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 
+from pharos_common.metrics import Metrics
 from pharos_common.settings import Settings
 from pharos_store.models import notification_outbox as queue
 from pharos_store.models import tg_user
@@ -32,12 +33,16 @@ class OutboxSender:
 
     def __init__(
         self, engine: AsyncEngine, bot: Telegram, settings: Settings,
-        *, clock: Callable[[], float] = time.monotonic,
+        *, clock: Callable[[], float] = time.monotonic, crash_hook: Callable[[str], None] | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         self.engine = engine
         self.bot = bot
         self.settings = settings
         self.clock = clock
+        # Test hook to simulate a crash between delivery steps (claim, Telegram send, recording the result).
+        self.crash = crash_hook or (lambda point: None)
+        self.metrics = metrics
         # A capacity-one bucket for each scope prevents bursts after idle periods.
         self._global_interval = 1 / settings.tg_global_rate
         self._chat_interval = 1 / settings.tg_per_chat_rate
@@ -110,6 +115,10 @@ class OutboxSender:
                 await conn.execute(update(tg_user).where(
                     tg_user.c.user_id == row["user_id"], tg_user.c.blocked_at.is_(None)
                 ).values(blocked_at=func.clock_timestamp()))
+            self.crash("outbox:finish_before_commit")
+        if owned is not None and self.metrics is not None:
+            self.metrics.inc("pharos_outbox_delivery_total", 1, "Outbox delivery results recorded by this bot process",
+                             {"result": status})
 
     async def _retry(self, row: RowMapping, delay: float, reason: str) -> None:
         if row["attempts"] >= self._attempt_limit(row["plain_only"]):
@@ -146,6 +155,7 @@ class OutboxSender:
         except TelegramError:
             await self._finish(row, status="dead", last_error="telegram_error")
         else:
+            self.crash("outbox:sent")
             await self._finish(row, status="sent", telegram_message_id=msg.message_id,
                                sent_at=func.clock_timestamp(), last_error=None)
 
@@ -169,6 +179,7 @@ class OutboxSender:
             chat_delay = next(iter(self._chat_ready.values()), float("inf")) - self.clock()
             return max(0.0, min(self.settings.outbox_poll_s, chat_delay))
         if row["status"] == "sending":
+            self.crash("outbox:claimed")
             # Bound the request by the lease even if the claim itself took a long time.
             remaining = deadline - loop.time()
             if remaining <= 0:

@@ -354,3 +354,12 @@ class FakeChain:
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
+
+
+def routed_transport(routes: dict[str, FakeChain]) -> httpx.MockTransport:
+    """Serve several fake RPC URLs (keyed by host) from one transport, each with its own faults."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return routes[request.url.host].handle(request)
+
+    return httpx.MockTransport(handle)

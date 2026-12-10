@@ -76,7 +76,7 @@ All amounts are `NUMERIC(78,0) CHECK (value >= 0)`, pool IDs `bytea` (32 bytes),
 | Table | Key | Purpose and invariants |
 |---|---|---|
 | `baseline` | id | Records Decision 4: block, block timestamp, implementation, ABI SHA-256, lookback range, and the statement that no history before this block is indexed. Written once. |
-| `contract_implementation` | address | First-seen block, upgrade transaction, ABI SHA-256, `gate_status` (`unknown`, `probing`, `structurally_ok`, `approved`, `rejected`), conformance report, approver and time. |
+| `contract_implementation` | address | First-seen block, upgrade transaction, ABI SHA-256, `gate_status` (`unknown`, `probing`, `structurally_ok`, `approved`, `rejected`), conformance report, approver and time, and the last applied admin decision (`decision`, `decided_by`, `decided_at`, `decision_id`). An admin rejection is sticky: neither a probe nor the configuration seed lifts it. |
 | `sync_cursor` | name | `last_block` and its hash. Advanced only in the same transaction as that window's data. |
 | `chain_event` | (block_number, log_index) | Transaction and block hash, topic0, event name or `unknown`, indexed pool, address and epoch, decoded arguments (uint256 as decimal strings), implementation. Inserted with `ON CONFLICT DO NOTHING`; retained for a configurable period. |
 | `epoch` | epoch_number | Boundary block and timestamp, total stake, active count, source (`event` or `baseline_read`). |
@@ -88,7 +88,7 @@ All amounts are `NUMERIC(78,0) CHECK (value >= 0)`, pool IDs `bytea` (32 bytes),
 | `wallet_pool_link` | (address, pool_id, source) | Discovery results tagged by source. |
 | `position_snapshot` | (address, pool_id) | Stake, principal, pending amount and activation epoch, effective stake, unclaimed reward, `as_of_block`, availability. |
 | `withdrawal_request` | surrogate id | `kind` (`v5` or `legacy`), pool, wallet, request ID or legacy index, amount, principal, reward, unlock epoch, status (`active`, `claimed`, `disappeared`), queued log, first and last seen block. A partial unique index on (pool, wallet, kind, request_id) where status is `active` allows request IDs to be reused. |
-| `state_change` | id, unique `change_key` | Scope (pool, position, global), kind, old and new values, block range, `evaluated` flag. |
+| `state_change` | id, unique `change_key` | Scope (pool, position, global), kind, old and new values, block range, block time of `to_block` (for Decision 4), `evaluated` flag. |
 | `component_heartbeat` | component | Last success, last error, details. |
 
 ## User domain (bot)
@@ -101,6 +101,7 @@ All amounts are `NUMERIC(78,0) CHECK (value >= 0)`, pool IDs `bytea` (32 bytes),
 | `wallet_pool_manual` | (user, address, pool): manual pool entries. |
 | `alert_subscription` | (user, scope type, scope ID, alert type) → enabled flag and thresholds (`abs_wei`, `bps`). |
 | `admin_audit` | Admin actions. |
+| `implementation_decision` | Admin `/approve_impl` and `/reject_impl` decisions (address, decision, hashed admin). The worker applies the newest row per address to `contract_implementation`. |
 
 ## Outbox
 
@@ -136,8 +137,8 @@ Rendering and alert rules treat `Reverted` and `Unavailable` as unknown. A walle
 
 - Each process has an async token bucket and a concurrency cap. Starting shares: worker 4 requests per second, bot 2, with a Multicall3 call counted as one (assumption, to be replaced by spike S1).
 - HTTP 429 and `-32011` trigger exponential backoff with jitter.
-- A circuit breaker opens after repeated failures; the bot then shows "chain data unavailable".
-- `RPC_URLS` is an ordered list for failover. Provider choice is deferred.
+- Each URL in `RPC_URLS` has its own circuit breaker, which opens after `BREAKER_FAILURE_THRESHOLD` failed requests and lets one probe through after `BREAKER_RESET_S`. When every breaker is open the bot shows "chain data unavailable".
+- `RPC_URLS` is an ordered list for failover (Decision 9). A request goes to the first URL whose breaker allows it; a rate limit, timeout or transport error moves it to the next URL at once, and backoff applies only after every allowed URL failed. A revert or other JSON-RPC error is an answer, not a transport failure, and never fails over. With every URL down the result is `Unavailable`, never zero or empty. URLs are identified by position in logs, status and metrics because they may contain API keys.
 
 ## Conformance and upgrade gate
 
@@ -148,9 +149,9 @@ At startup and whenever the implementation changes:
 3. `getImplAddress()` is read at B.
 4. If the implementation is approved, continue. Otherwise set `gate_status=probing` and run the probe.
 5. The probe checks that every used function selector and event topic appears in the implementation bytecode (except events marked non-critical because they are absent from bytecode), smoke-decodes every used read against known pools with shape checks, and records the result as `structurally_ok` or `rejected`.
-6. Only `approved` opens the gate. With `UPGRADE_POLICY=manual` (default), approval is an admin action. With `auto_structural`, `structurally_ok` is promoted automatically and admins are notified.
+6. Only `approved` opens the gate. With `UPGRADE_POLICY=manual` (default, Decision 1), approval is an admin action: `/approve_impl <address>` or `/reject_impl <address>` in a private chat. The bot records the decision in `implementation_decision`; the worker applies it to the allowlist on its next poll, reopens the gate and replays from the upgrade block, or keeps the gate closed on rejection. Adding the address to `APPROVED_IMPLEMENTATIONS` and restarting the worker still works, except for an implementation an admin rejected. With `auto_structural`, `structurally_ok` is promoted automatically and admins are notified when the gate reopens.
 
-At runtime, an `Upgraded` log or a changed `getImplAddress()` in any Multicall3 chunk triggers the gate. The worker commits everything strictly before the upgrade log, sets the cursor to `upgrade_block − 1`, and closes the gate. While closed, ingestion and rule evaluation stop, the bot labels data "as of block N; contract upgraded, verification pending", and admins are alerted. After approval, ingestion replays from the upgrade block.
+At runtime, an `Upgraded` log or a changed `getImplAddress()` in any Multicall3 chunk triggers the gate. The worker commits everything strictly before the upgrade log, sets the cursor to `upgrade_block − 1`, and closes the gate. While closed, ingestion and rule evaluation stop, the bot labels data "as of block N; contract upgraded, verification pending", and admins are alerted. After approval, ingestion replays from the upgrade block. Alerts held by the pause whose change is older than `MAX_ALERT_AGE_S` are replaced by one "delayed changes" notice per user (Decision 4). If the worker stops before the probe finishes, it re-runs the probe after restart.
 
 The probe proves entry points exist, not that their behaviour is unchanged. Behaviour can only be confirmed by Pharos.
 
@@ -300,7 +301,7 @@ Replays, restarts and re-evaluation cannot create duplicate outbox rows. One win
 | `/alerts` | Alert toggles and thresholds |
 | `/status` | Indexed block, lag, gate state, RPC health |
 | `/stop` | Deletes all of the user's data |
-| `/admin status`, `approve_impl`, `reject_impl`, `pause_alerts`, `resume_alerts` | Admins only; audited |
+| `/admin status` (also `/status` from an admin), `/approve_impl <address>`, `/reject_impl <address>` | Admins only (`ADMIN_USER_IDS`, private chat); audited. Status shows the pending implementation, its probe verdict and decisions not yet applied. Addresses must be `0x` plus 40 hex characters; mixed case must be a valid EIP-55 checksum. `pause_alerts` and `resume_alerts` are not implemented. |
 
 Multi-step conversation state is in memory; after a restart the user repeats the step.
 
@@ -313,18 +314,19 @@ Typed environment variables loaded with pydantic-settings; the process exits on 
 | Telegram | `TELEGRAM_BOT_TOKEN` (secret), `ADMIN_USER_IDS`, `TG_GLOBAL_RATE=25`, `TG_PER_CHAT_RATE=1` |
 | Database | `DATABASE_URL` (secret) |
 | Chain | `RPC_URLS`, `CHAIN_ID=1672`, `STAKING_PROXY`, `MULTICALL3`, `ABI_PATH`, `ABI_SHA256` |
-| Gate | `APPROVED_IMPLEMENTATIONS` (initial seed; the database is authoritative afterwards), `UPGRADE_POLICY=manual` |
+| Gate | `APPROVED_IMPLEMENTATIONS` (initial seed; the database is authoritative afterwards, and an admin rejection wins over it), `UPGRADE_POLICY=manual` |
 | Ingestion | `POLL_INTERVAL_S=15`, `LOG_WINDOW_BLOCKS=1000` (must be ≤ 1000), `CONFIRMATION_LAG_BLOCKS=30`, `RECONCILE_POOLS_S=300`, `RECONCILE_POSITIONS_S=300`, `LOOKBACK_MAX_WINDOWS=18` |
-| RPC budget | `RPC_RATE_PER_S`, `RPC_MAX_CONCURRENCY`, `MULTICALL_MAX_CALLS=50`, circuit breaker thresholds |
-| Alerts | `MAX_ALERT_AGE_S`, `EVAL_INTERVAL_S=60`, default thresholds, per-user caps, discovery cooldown |
-| Operations | `LOG_LEVEL`, `LOG_FORMAT=json`, `CHAIN_EVENT_RETENTION_DAYS=30`, optional `METRICS_PORT` |
+| RPC budget | `RPC_RATE_PER_S`, `RPC_MAX_CONCURRENCY`, `MULTICALL_MAX_CALLS=50`, `BREAKER_FAILURE_THRESHOLD=5`, `BREAKER_RESET_S=30` (per URL) |
+| Alerts | `MAX_ALERT_AGE_S=7200`, `EVAL_INTERVAL_S=60`, default thresholds, `MAX_WATCH_VALIDATORS=20`, `MAX_WATCH_WALLETS=10`, `DISCOVERY_COOLDOWN_S=30` |
+| Operations | `LOG_LEVEL`, `LOG_FORMAT=json`, `CHAIN_EVENT_RETENTION_DAYS=30`, `STATE_CHANGE_RETENTION_DAYS=30`, `OUTBOX_RETENTION_DAYS=30`, `RETENTION_INTERVAL_S=3600`, optional `METRICS_PORT` (unset: off) and `METRICS_HOST=127.0.0.1`, `OPERATOR_ALERT_INTERVAL_S=3600`, `OPERATOR_LAG_ALERT_S=600`, `OPERATOR_RPC_ALERT_S=300`, `OPERATOR_OUTBOX_AGE_ALERT_S=600`, `OPERATOR_OUTBOX_DEAD_ALERT=10` |
 
 # Observability
 
 - Structured JSON logs with component, block range, transaction, implementation and gate state.
 - `component_heartbeat` rows drive Docker health checks.
-- Metrics, through admin `/status` and an optional Prometheus endpoint: head, finalized and indexed block and lag; RPC requests by method and outcome, 429 counts and breaker state; gate status and unknown topics; reconciliation differences and epoch re-scans; outbox backlog and age; Telegram errors.
-- Operator alerts to admins through the outbox: lag over 10 minutes, gate closed, RPC unavailable over 5 minutes, outbox backlog older than 10 minutes, unknown topic, integrity incident.
+- Metrics, through admin `/status` and an optional Prometheus endpoint (`METRICS_PORT`, off by default; a dependency-free text exposition at `/metrics` in each process): head, finalized and indexed block and lag in blocks and seconds; gate open and halted; RPC requests, errors by kind, failovers and breaker state per URL position; outbox rows by status (queue depth) and delivery results; unknown topics.
+- Operator alerts to admins through the outbox, as direct messages to every `ADMIN_USER_IDS` user who has started the bot (Decision 10): gate closed, gate reopened, implementation rejected and integrity halt, written in the same transaction as the event; lag over 10 minutes, RPC unavailable over 5 minutes, outbox backlog older than 10 minutes and permanent delivery failures above a threshold, rate-limited to one per kind and admin per `OPERATOR_ALERT_INTERVAL_S`. Operator alerts share the outbox, so they cannot arrive while Telegram delivery itself is failing; logs and metrics cover that case.
+- Retention: every `RETENTION_INTERVAL_S` the worker deletes `chain_event`, evaluated `state_change` and terminal outbox rows (`sent`, `dead`, `suppressed`) older than their retention periods, in batches. It never deletes rows at or after the log cursor or the earliest unapproved upgrade block, unevaluated changes, or outbox rows that are pending, retrying or being sent. Backups: daily `pg_dump` with rotation, see [docs/runbook-backup.md](./docs/runbook-backup.md).
 
 # Testing
 
@@ -362,22 +364,22 @@ Typed environment variables loaded with pydantic-settings; the process exits on 
 | Reorgs if finality is not immediate | Low / High | Process only behind `finalized`, integrity halt |
 | Duplicate Telegram message after a crash | Very low / Low | Short leases, explicit resend policy |
 | Privacy of Telegram–wallet links | — / Medium | Minimal data, `/stop` deletion, privacy review |
-| Single VM or database loss | Low / Medium | Daily `pg_dump`; chain data can be rebuilt from a new baseline, user data cannot |
+| Single VM or database loss | Low / Medium | Daily `pg_dump` with rotation and a scripted restore check ([runbook](./docs/runbook-backup.md)); chain data can be rebuilt from a new baseline, user data cannot |
 
 # Open decisions
 
 | # | Decision | Needed by |
 |---|---|---|
-| 1 | Upgrade policy: `manual` (default) or `auto_structural` | M3 |
+| 1 | ~~Upgrade policy~~ Answered 2026-11-30, see below | M3 |
 | 2 | ~~Alert defaults~~ Provisionally answered 2026-11-30, see below | M2 |
 | 3 | ~~Pool-level `ValidatorReward` total in the digest~~ Provisionally answered 2026-11-30, see below | M2 |
-| 4 | Alerts delayed by a gate pause: send a delayed digest or drop alerts older than `MAX_ALERT_AGE_S` (proposed 2 h) | M3 |
+| 4 | ~~Alerts delayed by a gate pause~~ Answered 2026-11-30, see below | M3 |
 | 5 | ~~Crash-window policy~~ Provisionally answered 2026-11-30, see below | M2 |
 | 6 | ~~Newly rediscovered pools~~ Provisionally answered 2026-11-30, see below | M2 |
-| 7 | Per-user caps (proposed 20 validators, 10 wallets) and discovery cooldown | M3 |
+| 7 | ~~Per-user caps and discovery cooldown~~ Answered 2026-11-30, see below | M3 |
 | 8 | Node uptime: stays out of scope (recommended) or later milestone | Later |
-| 9 | RPC provider: public endpoint until spike S1 reports, then decide | M3 |
-| 10 | Admin user IDs and whether admin alerts go to a dedicated chat | M3 |
+| 9 | ~~RPC provider~~ Answered 2026-11-30 for now (public endpoint with failover), see below; revisit with the spike S1 result | M3 |
+| 10 | ~~Admin user IDs and admin chat~~ Answered 2026-11-30, see below | M3 |
 
 Answered on 2026-11-30: the baseline lookback is allowed (AD-06), implementation `0xcFc9…41e7A` is approved now, and the old database is discarded.
 
@@ -387,3 +389,11 @@ Provisionally answered on 2026-11-30 to start M2. These are the recommended defa
 - **3, `ValidatorReward` in the digest:** no. The digest shows only contract reads, in line with Decision 7.
 - **5, crash window:** resend. Rows in `sending` with an expired lease are retried (at-least-once).
 - **6, rediscovered pools:** added automatically and the user is notified through the outbox.
+
+Answered by the owner on 2026-11-30 for M3. These answers are binding:
+
+- **1, upgrade policy:** `manual` stays the default (`UPGRADE_POLICY=manual`); `auto_structural` remains a supported setting. Admins approve or reject with `/approve_impl` and `/reject_impl`; decisions are stored in the database, and approval through `APPROVED_IMPLEMENTATIONS` keeps working.
+- **4, alerts delayed by a gate pause:** when the gate reopens, alerts whose underlying change (block time) is older than `MAX_ALERT_AGE_S` (default 7,200 s) are dropped, including an epoch-close digest for an older boundary. Each affected user instead gets one "delayed changes" notice through the outbox, which says changes were detected while monitoring was paused and points to the current views. It is deduplicated like other outbox rows (`dl:{user}:c{max_change_id}` from evaluation, `dl:{user}:e{epoch}` from a digest) and is not repeated while the user already has one from the last `MAX_ALERT_AGE_S`. Fresh alerts are delivered normally. The age rule applies to any delay, so a long worker or RPC outage is handled the same way.
+- **7, per-user caps:** at most 20 watched validators (`MAX_WATCH_VALIDATORS`) and 10 tracked wallets (`MAX_WATCH_WALLETS`) per user, and one discovery per user per 30 s (`DISCOVERY_COOLDOWN_S`). An over-cap command gets a clear message and changes nothing; concurrent commands cannot exceed a cap.
+- **9, RPC:** the public endpoint stays the default. `RPC_URLS` supports ordered failover with a circuit breaker per URL; a failing URL is skipped and retried after `BREAKER_RESET_S`. Classification is unchanged: a revert is not a transport failure and never fails over, and when every URL is down reads are `Unavailable`, never zero or empty. A paid provider can be added to `RPC_URLS` once spike S1 reports.
+- **10, admins:** operator alerts are direct messages to each user in `ADMIN_USER_IDS`; there is no dedicated admin chat. Prometheus metrics are optional and off unless `METRICS_PORT` is set; they need no extra dependency.

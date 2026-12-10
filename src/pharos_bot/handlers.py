@@ -155,6 +155,7 @@ class BotHandlers:
             ("epoch", self.epoch), ("watch", self.watch), ("unwatch", self.unwatch), ("wallet", self.wallet),
             ("positions", self.positions), ("addpool", self.addpool), ("status", self.status), ("stop", self.stop),
             ("alerts", self.alerts), ("delegators", self.delegators), ("admin", self.admin),
+            ("approve_impl", self.approve_impl), ("reject_impl", self.reject_impl),
         ]:
             app.add_handler(CommandHandler(name, self.wrap(name, fn), filters=private))
         app.add_handler(CallbackQueryHandler(self.wrap("callback", self.callback)))
@@ -418,19 +419,43 @@ class BotHandlers:
         await send(update, h("Pool <code>{}</code> added for this wallet. Use /positions to read it.", "0x" + pool_id.hex()))
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if self.own_private_chat(update) and self.svc.is_admin(self.uid(update)):
+            await self._admin_status(update)
+            return
         ctx = await self.svc.context()
         cur, base, impl = await self.svc.status_data()
-        await send(update, views.status_view(ctx, cur, base, self.svc.reader.rpc.breaker.state, impl))
+        await send(update, views.status_view(ctx, cur, base, self.svc.reader.rpc.breaker_state, impl))
 
     async def admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.own_private_chat(update):
             return
         if context.args != ["status"]:
             raise UserError("Usage: /admin status")
-        backlog, oldest = await self.svc.admin_outbox_status(self.uid(update))
+        await self._admin_status(update)
+
+    async def _admin_status(self, update: Update) -> None:
+        st = await self.svc.admin_status(self.uid(update))
         ctx = await self.svc.context()
         cur, base, impl = await self.svc.status_data()
-        await send(update, views.admin_status_view(ctx, cur, base, self.svc.reader.rpc.breaker.state, impl, backlog, oldest))
+        await send(update, views.admin_status_view(ctx, cur, base, self.svc.reader.rpc.breaker_state, impl, st.backlog,
+                                                   st.oldest, st.pending, st.decisions))
+
+    async def approve_impl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._decide(update, context, "approved")
+
+    async def reject_impl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._decide(update, context, "rejected")
+
+    async def _decide(self, update: Update, context: ContextTypes.DEFAULT_TYPE, decision: str) -> None:
+        if not self.own_private_chat(update):
+            return
+        uid = self.uid(update)
+        if not self.svc.is_admin(uid):
+            raise UserError("This command is restricted to configured admins.")
+        args = context.args or []
+        if len(args) != 1:
+            raise UserError(f"Usage: /{'approve_impl' if decision == 'approved' else 'reject_impl'} <implementation address>")
+        await send(update, esc(await self.svc.decide_implementation(uid, args[0], decision)))
 
     async def alerts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.own_private_chat(update):

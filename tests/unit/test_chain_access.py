@@ -174,3 +174,91 @@ async def test_strict_decoding_rejects_bad_lengths() -> None:
             fn.decode(bad)
     with pytest.raises(StrictDecodeError):
         r.manifest.fn("paused").decode((2).to_bytes(32, "big"))
+
+
+# ---------------------------------------------------------------- multi-URL failover (decision 9)
+
+
+def failover_reader(primary: FakeChain, secondary: FakeChain, clock, **over):  # noqa: ANN001, ANN201
+    from fakechain import MANIFEST, MULTICALL3, PROXY, routed_transport
+    from helpers import no_sleep
+    from pharos_chain.reader import ChainReader
+    from pharos_chain.rpc import RpcClient
+
+    settings = make_settings(DB, **over)
+    rpc = RpcClient(
+        ["http://primary-rpc", "http://secondary-rpc"], rate_per_s=10_000, max_concurrency=4,
+        max_retries=settings.rpc_max_retries, breaker_threshold=settings.breaker_failure_threshold,
+        breaker_reset_s=settings.breaker_reset_s, clock=clock,
+        transport=routed_transport({"primary-rpc": primary, "secondary-rpc": secondary}), sleep=no_sleep,
+    )
+    return ChainReader(rpc, MANIFEST, staking_proxy=PROXY, multicall3=MULTICALL3, lag=5)
+
+
+@pytest.mark.parametrize("fault", ["http429", "rpc_32011", "timeouts"])
+async def test_failing_primary_fails_over_and_breaker_skips_it_until_reset(fault: str) -> None:
+    t = [0.0]
+    primary, secondary = chain_with_pools(), chain_with_pools()
+    setattr(primary.faults, fault, 10**6)
+    r = failover_reader(primary, secondary, lambda: t[0], breaker_failure_threshold=2, breaker_reset_s=30)
+    for _ in range(2):
+        batch = await r.read_many([r.call("totalStake")], 900)
+        assert batch.results[0] == Ok(3, 900)
+    status = r.rpc.endpoint_status()
+    assert [s["breaker"] for s in status] == ["open", "closed"] and r.rpc.breaker_state == "closed"
+    assert status[1]["failovers"] == 2 and "rpc" not in str(status)  # URLs are never exposed
+    tried = len(primary.requests)
+    for _ in range(3):
+        assert (await r.chain_id()) == Ok(1672, 0)
+    assert len(primary.requests) == tried and r.rpc.endpoints[0].stats.requests == 2  # skipped while open
+
+    # After the reset interval the primary gets one half-open probe; once healthy it is used again.
+    setattr(primary.faults, fault, 0)
+    t[0] = 31
+    assert (await r.chain_id()) == Ok(1672, 0)
+    assert r.rpc.endpoints[0].breaker.state == "closed" and r.rpc.endpoints[0].stats.requests == 3
+    secondary_before = r.rpc.endpoints[1].stats.requests
+    assert (await r.chain_id()) == Ok(1672, 0)
+    assert r.rpc.endpoints[1].stats.requests == secondary_before
+
+
+async def test_failed_half_open_probe_reopens_and_can_probe_again() -> None:
+    t = [0.0]
+    primary, secondary = chain_with_pools(), chain_with_pools()
+    primary.faults.blocked = True
+    r = failover_reader(primary, secondary, lambda: t[0], breaker_failure_threshold=1, breaker_reset_s=10)
+    assert (await r.chain_id()) == Ok(1672, 0)
+    assert r.rpc.endpoints[0].breaker.state == "open"
+    t[0] = 11
+    assert (await r.chain_id()) == Ok(1672, 0)  # probe fails, secondary answers
+    assert r.rpc.endpoints[0].breaker.state == "open" and r.rpc.endpoints[0].stats.requests == 2
+    primary.faults.blocked = False
+    t[0] = 22
+    assert (await r.chain_id()) == Ok(1672, 0)
+    assert r.rpc.endpoints[0].breaker.state == "closed" and r.rpc.endpoints[0].stats.requests == 3
+
+
+async def test_revert_is_an_answer_and_never_fails_over() -> None:
+    primary, secondary = chain_with_pools(), chain_with_pools()
+    primary.faults.revert_keys = {"getValidator"}
+    r = failover_reader(primary, secondary, lambda: 0.0, breaker_failure_threshold=1)
+    for _ in range(3):
+        batch = await r.read_many([r.call("getValidator", pool_id(1))], 900)
+        assert isinstance(batch.results[0], Reverted)
+    assert not secondary.requests and r.rpc.breaker_state == "closed"
+    assert r.rpc.endpoints[0].breaker.state == "closed"
+
+
+async def test_all_urls_down_is_unavailable_never_zero() -> None:
+    t = [0.0]
+    primary, secondary = chain_with_pools(), chain_with_pools()
+    primary.faults.http429 = 10**6
+    secondary.faults.blocked = True
+    r = failover_reader(primary, secondary, lambda: t[0], breaker_failure_threshold=1)
+    batch = await r.read_many([r.call("totalStake"), r.call("getAllValidators")], 900)
+    assert all(isinstance(x, Unavailable) for x in batch.results)
+    assert r.rpc.breaker_state == "open"
+    res = await r.chain_id()
+    assert isinstance(res, Unavailable) and res.kind == "transport" and "circuit open" in res.detail
+    logs = await r.get_logs(800, 900)
+    assert isinstance(logs, Unavailable)

@@ -73,3 +73,15 @@ def test_json_log_line_is_redacted() -> None:
     RedactingFilter().filter(rec)
     line = json.loads(JsonFormatter("worker").format(rec))
     assert "secret.rpc" not in json.dumps(line) and line["component"] == "worker"
+
+
+def test_m3_operational_defaults() -> None:
+    s = make()
+    assert s.upgrade_policy == "manual" and s.max_alert_age_s == 7200  # decisions 1 and 4
+    assert (s.chain_event_retention_days, s.state_change_retention_days, s.outbox_retention_days) == (30, 30, 30)
+    assert s.retention_interval_s == 3600 and s.metrics_port is None and s.metrics_host == "127.0.0.1"
+    assert (s.operator_lag_alert_s, s.operator_rpc_alert_s, s.operator_outbox_age_alert_s) == (600, 300, 600)
+    assert s.operator_alert_interval_s == 3600 and s.operator_outbox_dead_alert == 10
+    assert make(rpc_urls="https://a.example, https://b.example").rpc_urls == ["https://a.example", "https://b.example"]
+    with pytest.raises(Exception):
+        make(metrics_port=0)

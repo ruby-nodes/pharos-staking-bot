@@ -7,6 +7,7 @@ import signal
 from pharos_chain.abi import AbiError
 from pharos_chain.factory import build_reader
 from pharos_common.logs import setup_logging
+from pharos_common.metrics import Metrics, start_metrics_server
 from pharos_common.settings import load_settings
 from pharos_store.db import make_engine, upgrade_head
 
@@ -27,7 +28,9 @@ async def _run() -> int:
         log.critical("ABI check failed", extra={"detail": str(exc)})
         return 2
     engine = make_engine(db_url)
-    worker = Worker(engine, reader, settings)
+    metrics = Metrics() if settings.metrics_port is not None else None
+    worker = Worker(engine, reader, settings, metrics=metrics)
+    server = await start_metrics_server(metrics, settings.metrics_host, settings.metrics_port) if metrics else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -50,6 +53,8 @@ async def _run() -> int:
         log.critical("startup conformance failed", extra={"detail": str(exc)})
         return 2
     finally:
+        if server is not None:
+            server.close()
         await reader.rpc.aclose()
         await engine.dispose()
     return 0

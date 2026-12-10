@@ -53,18 +53,25 @@ async def get_impl(conn: AsyncConnection, address: bytes) -> dict[str, Any] | No
     return dict(row) if row else None
 
 
-async def seed_approved(conn: AsyncConnection, addresses: Iterable[bytes], abi_sha256: str) -> None:
+async def seed_approved(conn: AsyncConnection, addresses: Iterable[bytes], abi_sha256: str) -> list[bytes]:
+    """Approve configured implementations. An admin rejection in the database wins over the configuration;
+    returns the configured addresses that were left rejected for that reason."""
+    ci = m.contract_implementation
+    skipped: list[bytes] = []
     for addr in addresses:
-        stmt = insert(m.contract_implementation).values(
+        stmt = insert(ci).values(
             address=addr, abi_sha256=abi_sha256, gate_status="approved", approved_by="config", approved_at=func.now()
         )
         await conn.execute(
             stmt.on_conflict_do_update(
                 index_elements=["address"],
                 set_={"gate_status": "approved", "approved_by": "config", "approved_at": func.now(), "updated_at": func.now()},
-                where=m.contract_implementation.c.gate_status != "approved",
+                where=(ci.c.gate_status != "approved") & ci.c.decision.is_distinct_from("rejected"),
             )
         )
+        if (await conn.execute(select(ci.c.decision).where(ci.c.address == addr))).scalar() == "rejected":
+            skipped.append(addr)
+    return skipped
 
 
 async def upsert_impl(
@@ -89,11 +96,65 @@ async def upsert_impl(
         sets["upgrade_tx"] = func.coalesce(m.contract_implementation.c.upgrade_tx, upgrade_tx)
     stmt = insert(m.contract_implementation).values(**values)
     if gate_status is not None:
-        # an approval is never downgraded by a later probe
+        # An approval is never downgraded by a later probe, and an admin rejection is never lifted by one.
         sets["gate_status"] = text(
-            "CASE WHEN contract_implementation.gate_status = 'approved' THEN 'approved' ELSE excluded.gate_status END"
+            "CASE WHEN contract_implementation.gate_status = 'approved' THEN 'approved' "
+            "WHEN contract_implementation.decision = 'rejected' THEN 'rejected' ELSE excluded.gate_status END"
         )
     await conn.execute(stmt.on_conflict_do_update(index_elements=["address"], set_=sets))
+
+
+async def record_impl_decision(conn: AsyncConnection, address: bytes, decision: str, admin_hash: str) -> int:
+    """Bot side: persist an admin approval or rejection for the worker to apply."""
+    return (await conn.execute(
+        insert(m.implementation_decision).values(address=address, decision=decision, admin_hash=admin_hash)
+        .returning(m.implementation_decision.c.id)
+    )).scalar_one()
+
+
+async def unapplied_decisions(conn: AsyncConnection) -> list[dict[str, Any]]:
+    """The newest decision per address that the worker has not applied yet, oldest first."""
+    d, ci = m.implementation_decision, m.contract_implementation
+    newest = (
+        select(d.c.address, func.max(d.c.id).label("id")).group_by(d.c.address).subquery()
+    )
+    rows = (await conn.execute(
+        select(d).join(newest, d.c.id == newest.c.id)
+        .outerjoin(ci, ci.c.address == d.c.address)
+        .where(func.coalesce(ci.c.decision_id, 0) < d.c.id)
+        .order_by(d.c.id)
+    )).mappings().all()
+    return [dict(r) for r in rows]
+
+
+async def apply_impl_decision(conn: AsyncConnection, decision: dict[str, Any], abi_sha256: str) -> None:
+    """Worker side: apply one admin decision to the allowlist. Idempotent per decision ID."""
+    ci = m.contract_implementation
+    approved = decision["decision"] == "approved"
+    who = f"admin:{decision['admin_hash']}"
+    values: dict[str, Any] = {
+        "gate_status": "approved" if approved else "rejected", "decision": decision["decision"],
+        "decided_by": who, "decided_at": decision["created_at"], "decision_id": decision["id"],
+    }
+    if approved:
+        values.update(approved_by=who, approved_at=decision["created_at"])
+    else:
+        values.update(approved_by=None, approved_at=None)
+    stmt = insert(ci).values(address=decision["address"], abi_sha256=abi_sha256, **values)
+    await conn.execute(stmt.on_conflict_do_update(
+        index_elements=["address"], set_={**values, "updated_at": func.now()},
+        where=func.coalesce(ci.c.decision_id, 0) < decision["id"],
+    ))
+
+
+async def pending_implementations(conn: AsyncConnection) -> list[dict[str, Any]]:
+    """Implementations that are neither approved nor rejected by an admin, newest first."""
+    ci = m.contract_implementation
+    rows = (await conn.execute(
+        select(ci).where(ci.c.gate_status != "approved", ci.c.decision.is_distinct_from("rejected"))
+        .order_by(ci.c.first_seen_block.desc().nulls_last(), ci.c.updated_at.desc())
+    )).mappings().all()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------- cursor, baseline
@@ -344,6 +405,7 @@ async def _write_snapshot(
             if old_block is not None and old_v != new_v:
                 changes.append(
                     {
+                        "block_time": row.get("as_of_time"),
                         "change_key": f"{scope}:{scope_id}:{field}:{block}",
                         "scope": scope,
                         "scope_id": scope_id,
@@ -456,7 +518,7 @@ async def record_claimed_v5(conn: AsyncConnection, pool_id: bytes, address: byte
 
 async def sync_withdrawals(
     conn: AsyncConnection, kind: str, pool_id: bytes, address: bytes, current: dict[int, dict[str, Any]], block: int,
-    *, baseline: bool = False,
+    *, baseline: bool = False, block_time: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Reconcile active requests of one kind for a position against a read at `block`. Returns state-change rows.
 
@@ -483,7 +545,7 @@ async def sync_withdrawals(
                 changes.append({"change_key": f"withdrawal:{sid}:{kind}:{rid}:new:{block}", "scope": "withdrawal",
                                 "scope_id": sid, "kind": "withdrawal_new", "old_value": None,
                                 "new_value": {"v": json_value({"request_id": rid, **vals})}, "from_block": None,
-                                "to_block": block})
+                                "to_block": block, "block_time": block_time})
         elif r["last_seen_block"] <= block:
             await conn.execute(update(w).where(w.c.id == r["id"]).values(last_seen_block=block, **vals))
     for rid, r in stored.items():
@@ -491,7 +553,7 @@ async def sync_withdrawals(
             await conn.execute(update(w).where(w.c.id == r["id"]).values(status="disappeared", closed_block=block))
             changes.append({"change_key": f"withdrawal:{sid}:{kind}:{rid}:gone:{block}", "scope": "withdrawal",
                             "scope_id": sid, "kind": "withdrawal_closed", "old_value": {"v": str(rid)}, "new_value": None,
-                            "from_block": r["last_seen_block"], "to_block": block})
+                            "from_block": r["last_seen_block"], "to_block": block, "block_time": block_time})
     if changes:
         await conn.execute(insert(m.state_change).values(changes).on_conflict_do_nothing(index_elements=["change_key"]))
     return changes

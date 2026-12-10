@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -101,6 +102,41 @@ async def enqueue(
             return
 
 
+DELAYED_TYPE = "delayed_changes"
+
+
+def fmt_age(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} min"
+    return f"{seconds} s"
+
+
+async def enqueue_delayed_summary(
+    conn: AsyncConnection, user: UserId, key: str, payload: dict[str, Any], max_age_s: float,
+) -> None:
+    """Decision 4: one "delayed changes" notice instead of individual alerts older than MAX_ALERT_AGE_S.
+
+    The dedup key makes replays and re-evaluation idempotent. A catch-up after a pause spans several
+    evaluation passes and digests, so a notice is also skipped while the user already has one from the last
+    MAX_ALERT_AGE_S: the user gets one notice per pause.
+    """
+    q = m.notification_outbox.c
+    recent = (await conn.execute(select(q.id).where(
+        q.user_id == user, q.alert_type == DELAYED_TYPE, q.created_at > func.now() - timedelta(seconds=max_age_s),
+    ).limit(1))).scalar_one_or_none()
+    if recent is not None:
+        return
+    await enqueue(conn, user, key, DELAYED_TYPE, payload, "Delayed changes not sent individually", [
+        "Changes to validators or wallets you track were detected while monitoring was paused "
+        "(for example while a contract upgrade was being verified, or during an outage).",
+        f"Alerts for changes older than {fmt_age(max_age_s)} are not sent one by one.",
+        "Check the current state with /validator, /positions and /epoch.",
+    ])
+
+
 def _target(change: Change) -> tuple[str, bytes, bytes] | None:
     """Return alert type, watch key and pool ID for alertable change kinds."""
     scope, kind = change["scope"], change["kind"]
@@ -145,8 +181,14 @@ _STATUSES = ("pending_exit", "active", "pending_add", "bootstrapping", "inactive
 
 async def evaluate_changes(
     conn: AsyncConnection, block: int, default_bps: int, before_commit: Callable[[], None],
+    *, max_age_s: float | None = None, now: datetime | None = None,
 ) -> bool:
-    """Evaluate one ordered pass; caller checks monitoring state and owns the transaction."""
+    """Evaluate one ordered pass; caller checks monitoring state and owns the transaction.
+
+    With `max_age_s`, a change whose block time is older than `now - max_age_s` does not produce its
+    alert; each user who would have received one gets a single delayed-changes notice instead.
+    """
+    cutoff = now - timedelta(seconds=max_age_s) if max_age_s is not None and now is not None else None
     s = m.state_change
     changes = (await conn.execute(
         select(s).where(~s.c.evaluated, s.c.to_block <= block).order_by(s.c.id).with_for_update()
@@ -167,6 +209,7 @@ async def evaluate_changes(
             index[scope_id].append(user)
 
     groups: dict[UserId, list[tuple[int, str, str]]] = defaultdict(list)
+    delayed: dict[UserId, list[int]] = defaultdict(list)
     for change in changes:
         target = _target(change)
         if target is None:
@@ -174,12 +217,15 @@ async def evaluate_changes(
         alert_type, key, pool = target
         is_position = alert_type == "position_change"
         subject = f"Wallet {short_hex(key)} / {short_hex(pool)}" if is_position else f"Validator {short_hex(pool)}"
+        stale = cutoff is not None and change["block_time"] is not None and change["block_time"] < cutoff
         for user in (wallet_users if is_position else pool_users)[key]:
             sub = subs.get((user, "wallet" if is_position else "pool", key, alert_type), Subscription())
             line = _change_line(change, sub, default_bps, subject) if sub.enabled else None
             if line is None:
                 continue
-            if alert_type == "validator_status":
+            if stale:
+                delayed[user].append(change["id"])
+            elif alert_type == "validator_status":
                 await enqueue(conn, user, f"vs:{user}:{pool.hex()}:{change['to_block']}", alert_type,
                               {"change_id": change["id"]}, "Validator status change detected", [line])
             else:
@@ -192,6 +238,9 @@ async def evaluate_changes(
         await enqueue(conn, user, f"sd:{user}:{ids[-1]}", types[0],
                       {"change_ids": ids, "alert_types": types}, "Stake or position change detected",
                       [row[2] for row in group])
+    for user, ids in delayed.items():
+        assert max_age_s is not None
+        await enqueue_delayed_summary(conn, user, f"dl:{user}:c{ids[-1]}", {"change_ids": ids}, max_age_s)
     await conn.execute(update(s).where(s.c.id.in_([r["id"] for r in changes])).values(evaluated=True))
     before_commit()
     return True
@@ -199,7 +248,7 @@ async def evaluate_changes(
 
 async def observe_withdrawals(
     conn: AsyncConnection, pos: PositionRead, wallet: bytes, kind: str, current: dict[int, dict[str, Any]],
-    *, baseline: bool = False,
+    *, baseline: bool = False, block_time: datetime | None = None,
 ) -> None:
     """Reconcile requests, then detect new event-backed requests and claimability from the same pinned read.
 
@@ -207,7 +256,8 @@ async def observe_withdrawals(
     recorded without `withdrawal_new` or `withdrawal_claimable` changes.
     """
     block = pos.block
-    await repo.sync_withdrawals(conn, kind, pos.pool_id, wallet, current, block, baseline=baseline)
+    await repo.sync_withdrawals(conn, kind, pos.pool_id, wallet, current, block, baseline=baseline,
+                                block_time=block_time)
     if not isinstance(pos.current_epoch, Ok) or pos.current_epoch.block != block or not current:
         return
     w = m.withdrawal_request
@@ -233,7 +283,7 @@ async def observe_withdrawals(
             changes.append(dict(
                 change_key=f"withdrawal:{sid}:{kind}:{rid}:{trigger}:{block}", scope="withdrawal", scope_id=sid,
                 kind=f"withdrawal_{trigger}", old_value=None, new_value={"v": json_value({"request_id": rid, **vals})},
-                from_block=None, to_block=block,
+                from_block=None, to_block=block, block_time=block_time,
             ))
         if row["claimable"] is not claimable:
             await conn.execute(update(w).where(w.c.id == row["id"]).values(claimable=claimable))

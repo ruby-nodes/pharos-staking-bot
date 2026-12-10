@@ -19,7 +19,7 @@ from pharos_chain.state import PoolRead, PositionRead, legacy_claimable, read_gl
 from pharos_store import models as m, repo
 from pharos_store.rows import addr_bytes, addr_str, json_value
 
-from .alerts import MonitorPoint, Subscription, enqueue, subscriptions
+from .alerts import MonitorPoint, Subscription, enqueue, enqueue_delayed_summary, subscriptions
 
 DiscoverAtBoundary = Callable[[bytes, int, str, set[bytes]], Awaitable[DiscoveryResult]]
 
@@ -180,18 +180,25 @@ def _render(boundary: Boundary, values: DigestValues, watch: Watches) -> list[st
 class EpochDigests:
     def __init__(
         self, engine: AsyncEngine, reader: ChainReader, max_wait_s: float, discover_wallet: DiscoverAtBoundary,
+        max_alert_age_s: float | None = None,
     ) -> None:
         self.engine = engine
         self.reader = reader
         self.max_wait_s = max_wait_s
         self.discover_wallet = discover_wallet
+        self.max_alert_age_s = max_alert_age_s
+
+    def _too_old(self, boundary: Boundary) -> bool:
+        return (self.max_alert_age_s is not None and boundary.time is not None
+                and (datetime.now(UTC) - boundary.time).total_seconds() > self.max_alert_age_s)
 
     async def process(self, point: MonitorPoint, boundary: Boundary, before_commit: Callable[[], None]) -> None:
         async with self.engine.connect() as conn:
             users = await _audience(conn, boundary)
-        values = await self._read(boundary, users) if users else DigestValues()
+        too_old = self._too_old(boundary)
+        values = await self._read(boundary, users) if users and not too_old else DigestValues()
         expired = (datetime.now(UTC) - boundary.recorded_at).total_seconds() >= self.max_wait_s
-        if users and values.incomplete() and not expired:
+        if users and values.incomplete() and not expired and not too_old:
             return
         d = m.epoch_digest
         async with self.engine.begin() as conn:
@@ -202,6 +209,18 @@ class EpochDigests:
             if stored != (boundary.block, boundary.time) or not await point.still_current(conn):
                 return
             if users != await _audience(conn, boundary):
+                return
+            if too_old:
+                # Decision 4: a digest for a boundary older than MAX_ALERT_AGE_S is not sent.
+                assert self.max_alert_age_s is not None
+                for user in users:
+                    await enqueue_delayed_summary(conn, user, f"dl:{user}:e{boundary.epoch}",
+                                                  {"epoch": boundary.epoch}, self.max_alert_age_s)
+                await conn.execute(insert(d).values(
+                    epoch_number=boundary.epoch, boundary_block=boundary.block, status="skipped", recipients=0,
+                    detail="older than MAX_ALERT_AGE_S; delayed-changes notice instead" if users else "no eligible watchers",
+                ).on_conflict_do_nothing(index_elements=["epoch_number"]))
+                before_commit()
                 return
             for user, watch in users.items():
                 payload = {

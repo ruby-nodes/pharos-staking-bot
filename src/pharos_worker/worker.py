@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Callable
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from eth_utils import to_checksum_address
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from pharos_chain.discovery import DiscoveryResult
@@ -17,6 +18,7 @@ from pharos_chain.events import DecodedLog, decode_log
 from pharos_chain.reader import BlockHeader, ChainReader
 from pharos_chain.results import Ok, Unavailable
 from pharos_chain.state import read_global, read_pools, read_positions
+from pharos_common.metrics import Metrics, record_rpc
 from pharos_common.settings import Settings
 from pharos_store import models as m
 from pharos_store import repo
@@ -25,7 +27,9 @@ from pharos_store.rows import addr_bytes, addr_str, global_row, pool_row, positi
 from .alerts import evaluate_changes, monitor_point, observe_withdrawals
 from .digest import EpochDigests, discover_for_digest, pending_boundaries
 from .gate import GateController
+from .operator import Conditions, OperatorMonitor, gate_closed_lines, notify_admins
 from .rediscovery import queue_rediscovery, rediscover_wallet
+from .retention import RetentionResult, run_retention
 
 log = logging.getLogger(__name__)
 
@@ -70,8 +74,11 @@ class WorkerState:
     last_eval: float | None = None
     rescanned_epochs: set[int] = field(default_factory=set)
     head: int | None = None
+    head_time: datetime | None = None
     finalized: int | None = None
     rpc_ok_at: datetime | None = None
+    rpc_down_since: float | None = None
+    last_retention: float | None = None
     last_error: str | None = None
 
 
@@ -83,15 +90,20 @@ class Worker:
         settings: Settings,
         clock: Callable[[], float] = time.monotonic,
         crash_hook: Callable[[str], None] | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         self.engine = engine
         self.reader = reader
         self.settings = settings
         self.gate = GateController(engine, reader, settings)
+        self.gate.crash = self._crash
         self.clock = clock
         self.state = WorkerState()
         self.crash_hook = crash_hook or (lambda point: None)
-        self.digests = EpochDigests(engine, reader, settings.digest_max_wait_s, self._discover_digest_wallet)
+        self.metrics = metrics
+        self.digests = EpochDigests(engine, reader, settings.digest_max_wait_s, self._discover_digest_wallet,
+                                    settings.max_alert_age_s)
+        self.operator = OperatorMonitor(engine, settings, self._crash)
 
     # ------------------------------------------------------------ helpers
 
@@ -108,6 +120,7 @@ class Worker:
         latest, finalized = await self.reader.heads()
         if isinstance(latest, Ok):
             self.state.head = latest.value.number
+            self.state.head_time = ts(latest.value.timestamp)
         if isinstance(finalized, Ok):
             self.state.finalized = finalized.value.number
         if not (isinstance(latest, Ok) and isinstance(finalized, Ok)):
@@ -136,6 +149,9 @@ class Worker:
         if status != "approved":
             async with self.engine.begin() as conn:
                 await repo.set_gate(conn, addr_bytes(impl), False, f"implementation {status} at baseline")
+                await notify_admins(conn, self.settings.admin_user_ids, "gate_closed", f"{impl.lower()}:baseline",
+                                    "upgrade gate closed", gate_closed_lines(impl, None, None,
+                                                                             f"implementation {status} at baseline"))
             log.error("baseline blocked: implementation not approved", extra={"implementation": impl, "gate_status": status})
             return False
         g, gb = await read_global(self.reader, b0, impl)
@@ -273,6 +289,10 @@ class Worker:
                                        first_seen_block=upgrade.block_number, upgrade_tx=upgrade.tx_hash)
                 await repo.set_gate(conn, addr_bytes(new_impl), False, "contract upgraded, verification pending",
                                     upgrade.block_number)
+                await notify_admins(conn, self.settings.admin_user_ids, "gate_closed",
+                                    f"{new_impl.lower()}:{upgrade.block_number}", "upgrade gate closed",
+                                    gate_closed_lines(new_impl, upgrade.block_number, cursor_hdr.number,
+                                                      "Upgraded event for an implementation that is not approved"))
             elif impl != start_impl:
                 await repo.set_gate(conn, addr_bytes(impl), True, None)
             self._crash("window:before_commit")
@@ -356,6 +376,7 @@ class Worker:
                     if isinstance(av, Ok):
                         await repo.register_pools(conn, av.value, "all_validators", block)
                     await repo.clear_dirty(conn, "global", dirty["global"])
+                    self._crash("reconcile:global_before_commit")
                 if isinstance(g.fields["current_epoch"], Ok):
                     await self.epoch_consistency_check(g.fields["current_epoch"].value, block)
 
@@ -376,7 +397,8 @@ class Worker:
             async with self.engine.begin() as conn:
                 await repo.clear_dirty(conn, "discovery", untracked_discovery)
         for address in sorted(dirty["discovery"] & tracked):
-            result = await rediscover_wallet(self.engine, self.reader, address, block, as_of, impl)
+            result = await rediscover_wallet(self.engine, self.reader, address, block, as_of, impl,
+                                             before_commit=lambda: self._crash("rediscovery:before_commit"))
             if result.impl_changed:
                 await self.handle_impl_change(result.implementation, block)
                 return False
@@ -445,19 +467,20 @@ class Worker:
                                    "reward_amount": r.result.value.reward_amount, "unlock_epoch": r.result.value.unlock_epoch}
                     for r in pos.v5_requests if r.result.value.exists
                 }
-                await observe_withdrawals(conn, pos, wallet, "v5", v5, baseline=baseline)
+                await observe_withdrawals(conn, pos, wallet, "v5", v5, baseline=baseline, block_time=as_of)
                 legacy = {
                     e.index: {"amount": e.amount, "principal_amount": e.principal_amount, "reward_amount": e.reward_amount,
                               "unlock_epoch": e.unlock_epoch}
                     for e in pos.legacy.value
                 }
-                await observe_withdrawals(conn, pos, wallet, "legacy", legacy, baseline=baseline)
+                await observe_withdrawals(conn, pos, wallet, "legacy", legacy, baseline=baseline, block_time=as_of)
             if len(complete) == len(wr.positions):
                 await repo.clear_dirty(conn, "wallet", [wallet])
                 await repo.clear_dirty(conn, "position", [k for k in dirty["position"] if k[:20] == wallet])
             else:
                 await repo.clear_dirty(conn, "position", [position_key(wallet, p.pool_id) for p in complete])
                 await repo.mark_dirty(conn, "wallet", [wallet], block)
+            self._crash("reconcile:wallet_before_commit")
         return True
 
     async def epoch_consistency_check(self, current_epoch: int, block: int) -> None:
@@ -529,6 +552,11 @@ class Worker:
             await repo.set_cursor(conn, hdr.value.number, hdr.value.hash, ts(hdr.value.timestamp))
             await repo.upsert_impl(conn, addr_bytes(observed), self.reader.bundle.sha256, "probing", first_seen_block=upgrade_block)
             await repo.set_gate(conn, addr_bytes(observed), False, "implementation changed, verification pending", upgrade_block)
+            await notify_admins(conn, self.settings.admin_user_ids, "gate_closed", f"{observed.lower()}:{upgrade_block}",
+                                "upgrade gate closed", gate_closed_lines(
+                                    observed, upgrade_block, hdr.value.number,
+                                    "implementation changed in reads without a processed Upgraded event"))
+            self._crash("gate:impl_change_before_commit")
         log.error("implementation change detected in reads; gate closed",
                   extra={"upgrade_block": upgrade_block, "implementation": observed})
         await self.gate.evaluate(observed, max(block, upgrade_block), upgrade_block)
@@ -585,7 +613,8 @@ class Worker:
                 if not await point.still_current(conn):
                     return
                 evaluated = await evaluate_changes(conn, point.block, self.settings.alert_default_bps,
-                                                   lambda: self._crash("alerts:before_commit"))
+                                                   lambda: self._crash("alerts:before_commit"),
+                                                   max_age_s=self.settings.max_alert_age_s, now=datetime.now(UTC))
             if evaluated:
                 self.state.last_eval = now
         for boundary in boundaries:
@@ -609,13 +638,19 @@ class Worker:
         gate = await self.gate.current()
         if gate is not None and gate["halted"]:
             return "halted"
+        await self.gate.apply_decisions()
         pinned = await self._pinned()
         if pinned is None:
+            if self.state.rpc_down_since is None:
+                self.state.rpc_down_since = self.clock()
             return "rpc_unavailable"
+        self.state.rpc_down_since = None
         if not await self.ensure_baseline(pinned):
             return "baseline_pending"
         if not await self.gate.try_reopen():
-            return "gate_closed"
+            await self.gate.resume_probe(pinned.number)
+            if not await self.gate.try_reopen():
+                return "gate_closed"
         try:
             await self.check_cursor_hash()
             await self.reconcile_dirty()
@@ -630,9 +665,41 @@ class Worker:
         except IntegrityHalt as exc:
             async with self.engine.begin() as conn:
                 await repo.halt(conn, str(exc))
+                await notify_admins(conn, self.settings.admin_user_ids, "halted",
+                                    hashlib.sha256(str(exc).encode()).hexdigest()[:16], "worker halted", [
+                                        f"Integrity incident: {exc}.",
+                                        "Indexing is halted until an operator investigates; see the runbook.",
+                                    ])
             log.critical("integrity incident; worker halted", extra={"detail": str(exc)})
             return "halted"
         return "ok"
+
+    # ------------------------------------------------------------ operations
+
+    async def maybe_retention(self, now: datetime | None = None) -> RetentionResult | None:
+        last = self.state.last_retention
+        if last is not None and self.clock() - last < self.settings.retention_interval_s:
+            return None
+        result = await run_retention(self.engine, self.settings, now=now, crash=self._crash)
+        self.state.last_retention = self.clock()
+        return result
+
+    def _lag_s(self, cur: dict[str, Any] | None) -> float | None:
+        """Indexing lag in chain time: head block time minus indexed block time."""
+        if not cur or not cur["block_timestamp"] or not self.state.head_time:
+            return None
+        return max(0.0, (self.state.head_time - cur["block_timestamp"]).total_seconds())
+
+    async def conditions(self) -> Conditions:
+        async with self.engine.connect() as conn:
+            cur = await repo.get_cursor(conn)
+            gate = await repo.get_gate(conn)
+        down = self.clock() - self.state.rpc_down_since if self.state.rpc_down_since is not None else None
+        return Conditions(gate_open=bool(gate and gate["is_open"]), halted=bool(gate and gate["halted"]),
+                          lag_s=self._lag_s(cur), rpc_down_s=down)
+
+    async def check_operator(self) -> list[str]:
+        return await self.operator.check(await self.conditions())
 
     async def heartbeat(self, label: str) -> None:
         async with self.engine.connect() as conn:
@@ -649,7 +716,8 @@ class Worker:
             "gate_open": bool(gate and gate["is_open"]),
             "gate_reason": gate["reason"] if gate else None,
             "halted": bool(gate and gate["halted"]),
-            "breaker": self.reader.rpc.breaker.state,
+            "breaker": self.reader.rpc.breaker_state,
+            "rpc_endpoints": self.reader.rpc.endpoint_status(),
             "rpc_requests": self.reader.rpc.stats.requests,
             "rpc_rate_limited": self.reader.rpc.stats.rate_limited,
             "unknown_events": unknown,
@@ -658,6 +726,29 @@ class Worker:
         ok = label in ("ok", "gate_closed", "baseline_pending")
         async with self.engine.begin() as conn:
             await repo.heartbeat(conn, "worker", ok, None if ok else (self.state.last_error or label), details)
+        if self.metrics is not None:
+            await self._record_metrics(details, cur)
+
+    async def _record_metrics(self, details: dict[str, Any], cur: dict[str, Any] | None) -> None:
+        mt = self.metrics
+        assert mt is not None
+        q = m.notification_outbox.c
+        async with self.engine.connect() as conn:
+            by_status = dict((await conn.execute(select(q.status, func.count()).group_by(q.status))).tuples().all())
+        mt.set("pharos_indexed_block", details["cursor"], "Last indexed block (log cursor)")
+        mt.set("pharos_chain_head_block", details["head"], "Latest chain head seen by the worker")
+        mt.set("pharos_finalized_block", details["finalized"], "Latest finalized block seen by the worker")
+        mt.set("pharos_indexing_lag_blocks", details["lag_blocks"], "min(head, finalized) minus the indexed block")
+        mt.set("pharos_indexing_lag_seconds", self._lag_s(cur), "Head block time minus indexed block time")
+        mt.set("pharos_gate_open", details["gate_open"], "1 if the upgrade gate is open")
+        mt.set("pharos_worker_halted", details["halted"], "1 if the worker halted on an integrity incident")
+        mt.set("pharos_unknown_events", details["unknown_events"], "Stored events with unknown topics")
+        record_rpc(mt, details["rpc_endpoints"])
+        mt.clear("pharos_outbox_rows")
+        for status in ("pending", "retry", "sending", "sent", "dead", "suppressed", "uncertain"):
+            mt.set("pharos_outbox_rows", by_status.get(status, 0),
+                   "Outbox rows by status (queue depth: pending, retry, sending; sent and dead within retention)",
+                   {"status": status})
 
     async def run_forever(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -670,6 +761,11 @@ class Worker:
                 await self.heartbeat(label)
             except Exception:
                 log.exception("heartbeat failed")
+            for job in (self.check_operator, self.maybe_retention):
+                try:
+                    await job()
+                except Exception:
+                    log.exception("periodic job failed", extra={"job": job.__name__})
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.settings.poll_interval_s)
             except TimeoutError:

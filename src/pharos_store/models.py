@@ -112,9 +112,16 @@ contract_implementation = Table(
     Column("approved_by", Text),
     TS(name="approved_at"),
     TS(name="updated_at", nullable=False, server_default=now()),
+    # The last admin decision applied by the worker (from implementation_decision). An admin rejection is
+    # sticky: later probes and the configuration seed do not override it; only an admin approval does.
+    Column("decision", Text),
+    Column("decided_by", Text),
+    TS(name="decided_at"),
+    Column("decision_id", BigInteger),
     CheckConstraint(
         "gate_status IN ('unknown','probing','structurally_ok','approved','rejected')", name="gate_status_valid"
     ),
+    CheckConstraint("decision IS NULL OR decision IN ('approved','rejected')", name="decision_valid"),
     bytes_len("address", 20),
 )
 
@@ -367,6 +374,8 @@ state_change = Table(
     Column("to_block", BigInteger, nullable=False),
     Column("evaluated", Boolean, nullable=False, server_default=text("false")),
     TS(name="created_at", nullable=False, server_default=now()),
+    # Block time of to_block; alerts older than MAX_ALERT_AGE_S are summarised instead of sent (decision 4).
+    TS(name="block_time"),
     CheckConstraint("scope IN ('pool','position','global','withdrawal')", name="scope_valid"),
     Index("ix_state_change_unevaluated", "id", postgresql_where=text("NOT evaluated")),
 )
@@ -474,6 +483,20 @@ alert_subscription = Table(
         "alert_type IN ('validator_status','validator_stake','position_change','epoch_close')", name="alert_type_valid"
     ),
     *nonneg("alert_subscription", "abs_wei"),
+)
+
+implementation_decision = Table(
+    "implementation_decision",
+    metadata,
+    # Written by the bot (/approve_impl, /reject_impl); the worker applies the newest row per address.
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("address", LargeBinary, nullable=False),
+    Column("decision", Text, nullable=False),
+    Column("admin_hash", Text, nullable=False),
+    TS(name="created_at", nullable=False, server_default=now()),
+    CheckConstraint("decision IN ('approved','rejected')", name="decision_valid"),
+    bytes_len("address", 20),
+    Index("ix_implementation_decision_address", "address", "id"),
 )
 
 admin_audit = Table(

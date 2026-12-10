@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     breaker_failure_threshold: int = Field(5, ge=1)
     breaker_reset_s: float = Field(30.0, gt=0)
 
+    # Decision 4: an alert whose underlying change (block time) is older than this is not sent individually;
+    # each affected user gets one "delayed changes" summary instead.
     max_alert_age_s: int = Field(7200, gt=0)
     eval_interval_s: float = Field(60.0, gt=0)
     # Decision 2 (provisional): 100 bps (1%) and no absolute floor; users override per subscription.
@@ -73,15 +75,28 @@ class Settings(BaseSettings):
     outbox_max_attempts: int = Field(8, ge=1, le=100)
     outbox_lease_s: float = Field(120.0, gt=0)
     outbox_poll_s: float = Field(2.0, gt=0)
+    # Decision 7: per-user caps and the per-user discovery cooldown.
     max_watch_validators: int = Field(20, ge=1)
     max_watch_wallets: int = Field(10, ge=1)
     discovery_cooldown_s: float = Field(30.0, ge=0)
     refresh_cooldown_s: float = Field(30.0, ge=0)
 
+    # Decision 10: operator alerts go to every ADMIN_USER_IDS user who has started the bot.
+    operator_alert_interval_s: float = Field(3600.0, gt=0)
+    operator_lag_alert_s: float = Field(600.0, gt=0)
+    operator_rpc_alert_s: float = Field(300.0, gt=0)
+    operator_outbox_age_alert_s: float = Field(600.0, gt=0)
+    operator_outbox_dead_alert: int = Field(10, ge=1)
+
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_format: Literal["json", "text"] = "json"
     chain_event_retention_days: int = Field(30, ge=1)
-    metrics_port: int | None = None
+    outbox_retention_days: int = Field(30, ge=1)
+    state_change_retention_days: int = Field(30, ge=1)
+    retention_interval_s: float = Field(3600.0, gt=0)
+    # Optional Prometheus text endpoint; unset means disabled.
+    metrics_port: int | None = Field(None, ge=1, le=65535)
+    metrics_host: str = "127.0.0.1"
     heartbeat_max_age_s: float = Field(180.0, gt=0)
 
     @field_validator("admin_user_ids", "rpc_urls", "approved_implementations", mode="before")

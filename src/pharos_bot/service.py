@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from eth_utils import to_checksum_address
+from eth_utils import is_checksum_address, to_checksum_address
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -18,6 +18,7 @@ from pharos_chain.reader import BlockHeader, ChainReader
 from pharos_chain.results import Ok, Result, Unavailable
 from pharos_chain.state import PoolRead, WalletRead, effective_stake, read_pools, read_positions
 from pharos_common.logs import hash_user_id
+from pharos_common.metrics import Metrics, record_rpc
 from pharos_common.settings import Settings
 from pharos_store import models as m
 from pharos_store import repo
@@ -27,6 +28,7 @@ from .render import WEI
 from .views import ChainContext
 
 ADDRESS_RE = re.compile(r"^(0x)?[0-9a-fA-F]{40}$")
+IMPL_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 POOL_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 LABEL_RE = re.compile(r"^[\w .\-]{1,32}$")
 ALERT_TYPES = {
@@ -53,6 +55,17 @@ def parse_pool_id(text: str) -> bytes:
     if not POOL_RE.match(text):
         raise UserError("A pool ID must be 64 hexadecimal characters (optionally prefixed with 0x).")
     return bytes.fromhex(text[2:] if text.lower().startswith("0x") else text)
+
+
+def parse_impl_address(text: str) -> bytes:
+    """Admin input: a 0x-prefixed address. Mixed case must be a valid EIP-55 checksum."""
+    text = text.strip()
+    if not IMPL_ADDRESS_RE.match(text):
+        raise UserError("An implementation address must be 0x followed by 40 hexadecimal characters.")
+    body = text[2:]
+    if body not in (body.lower(), body.upper()) and not is_checksum_address(text):
+        raise UserError("The address checksum (EIP-55 letter case) does not match. Paste it exactly, or in lower case.")
+    return bytes.fromhex(body)
 
 
 def parse_label(text: str | None) -> str | None:
@@ -92,6 +105,14 @@ class Cooldown:
 
 
 @dataclass(frozen=True)
+class AdminStatus:
+    backlog: int
+    oldest: datetime | None
+    pending: list[dict[str, Any]]
+    decisions: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class DelegatorList:
     pool_id: bytes
     header: BlockHeader
@@ -107,6 +128,7 @@ class BotService:
         self.discovery_cooldown = Cooldown(settings.discovery_cooldown_s, clock)
         self.refresh_cooldown = Cooldown(settings.refresh_cooldown_s, clock)
         self.stale_after_s = max(120.0, 4 * settings.poll_interval_s)
+        self.metrics: Metrics | None = None
 
     # ------------------------------------------------------------ context
 
@@ -162,6 +184,12 @@ class BotService:
     async def ensure_user(self, user_id: int) -> None:
         async with self.engine.begin() as conn:
             await conn.execute(pg_insert(m.tg_user).values(user_id=user_id).on_conflict_do_nothing())
+
+    @staticmethod
+    async def _lock_user(conn: AsyncConnection, user_id: int) -> None:
+        """Serialize a user's watchlist changes so concurrent commands cannot exceed the caps (decision 7)."""
+        await conn.execute(pg_insert(m.tg_user).values(user_id=user_id).on_conflict_do_nothing())
+        await conn.execute(select(m.tg_user.c.user_id).where(m.tg_user.c.user_id == user_id).with_for_update())
 
     async def set_blocked(self, user_id: int, blocked: bool) -> None:
         """Record whether a known user blocked the bot. Never creates a user; writes only on a state change."""
@@ -359,6 +387,7 @@ class BotService:
 
     async def watch(self, user_id: int, pool_id: bytes) -> str:
         async with self.engine.begin() as conn:
+            await self._lock_user(conn, user_id)
             n = (await conn.execute(select(func.count()).select_from(m.watch_validator).where(m.watch_validator.c.user_id == user_id))).scalar()
             exists = (await conn.execute(select(m.watch_validator.c.pool_id).where(
                 m.watch_validator.c.user_id == user_id, m.watch_validator.c.pool_id == pool_id))).first()
@@ -389,6 +418,7 @@ class BotService:
 
     async def add_wallet(self, user_id: int, address: bytes, label: str | None) -> str:
         async with self.engine.begin() as conn:
+            await self._lock_user(conn, user_id)
             exists = (await conn.execute(select(m.watch_wallet.c.address).where(
                 m.watch_wallet.c.user_id == user_id, m.watch_wallet.c.address == address))).first()
             if exists:
@@ -538,8 +568,11 @@ class BotService:
             gate = await repo.get_gate(conn)
         return cur, base, gate["implementation"] if gate else None
 
+    def is_admin(self, user_id: int | None) -> bool:
+        return user_id is not None and user_id in self.settings.admin_user_ids
+
     async def admin_outbox_status(self, user_id: int) -> tuple[int, datetime | None]:
-        if user_id not in self.settings.admin_user_ids:
+        if not self.is_admin(user_id):
             raise UserError("Admin status is restricted to configured admins.")
         q = m.notification_outbox.c
         async with self.engine.begin() as conn:
@@ -548,8 +581,56 @@ class BotService:
                 q.status.in_(("pending", "retry", "sending"))))).one()
         return backlog, oldest
 
-    async def heartbeat(self, ok: bool, error: str | None = None) -> None:
+    async def admin_status(self, user_id: int) -> AdminStatus:
+        """Outbox health and implementations awaiting a decision. Admins only; audited."""
+        backlog, oldest = await self.admin_outbox_status(user_id)
+        async with self.engine.connect() as conn:
+            pending = await repo.pending_implementations(conn)
+            decisions = await repo.unapplied_decisions(conn)
+        return AdminStatus(backlog, oldest, pending, decisions)
+
+    async def decide_implementation(self, user_id: int, text: str, decision: str) -> str:
+        """Record an admin approval or rejection; the worker applies it, reopens the gate and replays."""
+        if not self.is_admin(user_id):
+            raise UserError("This command is restricted to configured admins.")
+        assert decision in ("approved", "rejected")
+        address = parse_impl_address(text)
+        checksum = to_checksum_address(address)
         async with self.engine.begin() as conn:
-            await repo.heartbeat(conn, "bot", ok, error, {"breaker": self.reader.rpc.breaker.state,
+            row = await repo.get_impl(conn, address)
+            if row is None:
+                raise UserError("The worker has not seen this implementation. Check the address in /admin status.")
+            status = row["gate_status"]
+            if status == "approved" and decision == "approved":
+                return f"{checksum} is already approved."
+            if status == "approved":
+                raise UserError("An approved implementation cannot be rejected with this command.")
+            if decision == "rejected" and row["decision"] == "rejected":
+                return f"{checksum} is already rejected."
+            gate = await repo.get_gate(conn)
+            decision_id = await repo.record_impl_decision(conn, address, decision, hash_user_id(user_id))
+            verdict = (row["conformance_report"] or {}).get("verdict", "not probed")
+            await conn.execute(insert(m.admin_audit).values(
+                admin_hash=hash_user_id(user_id), action="approve_impl" if decision == "approved" else "reject_impl",
+                details={"implementation": checksum, "decision_id": decision_id, "previous_status": status,
+                         "probe_verdict": verdict},
+            ))
+        is_gate_impl = gate is not None and gate["implementation"] == address
+        if decision == "approved":
+            replay = ""
+            if is_gate_impl and gate["upgrade_block"] is not None:
+                replay = f" and replays from block {gate['upgrade_block']:,}"
+            return (f"Approval recorded for {checksum} (status {status}, probe verdict {verdict}). The worker applies "
+                    f"it on its next poll, reopens the upgrade gate{replay}.")
+        return (f"Rejection recorded for {checksum} (probe verdict {verdict}). The upgrade gate stays closed and "
+                f"ingestion and alerts remain paused until another implementation is approved.")
+
+    async def heartbeat(self, ok: bool, error: str | None = None) -> None:
+        endpoints = self.reader.rpc.endpoint_status()
+        async with self.engine.begin() as conn:
+            await repo.heartbeat(conn, "bot", ok, error, {"breaker": self.reader.rpc.breaker_state,
+                                                         "rpc_endpoints": endpoints,
                                                          "rpc_requests": self.reader.rpc.stats.requests})
+        if self.metrics is not None:
+            record_rpc(self.metrics, endpoints)
 

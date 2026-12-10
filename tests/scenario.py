@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from eth_utils import to_checksum_address
+
 from fakechain import FakeChain, FakePool, FakePosition, address, pool_id
 
 E18 = 10**18
@@ -10,9 +12,9 @@ OWNER1, OWNER2, OWNER3 = address(101), address(102), address(103)
 W1, W2 = address(1), address(2)
 
 
-def scenario() -> FakeChain:
+def scenario(base_ts: int | None = None) -> FakeChain:
     """Baseline at head 3000 (B0 = 2995 with lag 5), then events in later blocks."""
-    c = FakeChain(head=3000)
+    c = FakeChain(head=3000) if base_ts is None else FakeChain(head=3000, base_ts=base_ts)
     st = c.base
     st.epoch = 100
     st.pools = {
@@ -78,4 +80,36 @@ def scenario() -> FakeChain:
 
     c.mutate(5300, commission)
     c.add_log("CommissionRateChanged", 5300, poolId=P2, oldRate=800, newRate=1000)
+    return c
+
+
+UPGRADE_BLOCK = 4500
+OTHER_IMPL = to_checksum_address("0x" + "ab" * 20)
+
+
+def upgrade_scenario(base_ts: int | None = None) -> FakeChain:
+    """scenario() plus an `Upgraded` log at block 4500 to OTHER_IMPL (same bytecode, so the probe passes),
+    and a fresh validator stake change at block 5900 after the upgrade."""
+    import gzip
+    import json
+    from pathlib import Path
+
+    from fakechain import NEW_IMPL
+
+    c = scenario(base_ts)
+    impls = json.loads(gzip.decompress((Path(__file__).parent / "fixtures" / "implementations.json.gz").read_bytes()))
+    c.code = {to_checksum_address(k): bytes.fromhex(v[2:]) for k, v in impls["code"].items()}
+    other = OTHER_IMPL
+    c.code[other] = c.code[NEW_IMPL]
+    c.impl_schedule = [(0, NEW_IMPL), (UPGRADE_BLOCK, other)]
+    c.add_log("Upgraded", UPGRADE_BLOCK, implementation=other)
+
+    def delegate(s):  # noqa: ANN001
+        s.positions.setdefault((P1, W2), FakePosition())
+        s.positions[(P1, W2)].stake += 200 * E18
+        s.positions[(P1, W2)].principal += 200 * E18
+        s.pools[P1].total_stake += 200 * E18
+
+    c.mutate(5900, delegate)
+    c.add_log("StakeDelegated", 5900, delegator=W2, poolId=P1, amount=200 * E18, effectiveEpoch=102)
     return c

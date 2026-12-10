@@ -13,7 +13,8 @@ from pharos_chain.rpc import CircuitBreaker, RpcClient
 from pharos_common.settings import Settings
 from pharos_store import models as m
 
-VOLATILE = {"updated_at", "created_at", "recorded_at", "inserted_at", "ran_at", "beat_at", "approved_at", "id", "ref"}
+VOLATILE = {"updated_at", "created_at", "recorded_at", "inserted_at", "ran_at", "beat_at", "approved_at", "decided_at",
+            "decision_id", "id", "ref"}
 
 
 async def no_sleep(_: float) -> None:
@@ -32,6 +33,8 @@ def make_settings(db_url: str, **over: Any) -> Settings:
         lookback_max_windows=5,
         rpc_max_retries=2,
         breaker_failure_threshold=1000,
+        # Fake chain block times are months old; tests of decision 4 set their own age limit.
+        max_alert_age_s=10**9,
     )
     base.update(over)
     return Settings(_env_file=None, **base)  # type: ignore[call-arg]
