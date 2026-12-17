@@ -1,8 +1,8 @@
 # Deploy and operate the Pharos staking bot with Docker Compose
 
-This guide is for operators of the existing Compose deployment. The bot is read-only: it does not
-deploy validators, sign transactions or move funds. These instructions describe the repository
-configuration; they are not evidence of a live deployment or production readiness.
+This guide is for operators deploying the bot with Compose on mainnet or Atlantic testnet. The bot
+is read-only: it does not deploy validators, sign transactions or move funds. These instructions
+describe the repository configuration; they are not evidence of a live deployment or production readiness.
 
 **Before production:** follow the [Atlantic testing guide](./atlantic-testnet.md), including the
 six-epoch delivery check. The [milestones](../tasks.md) also call for a mainnet delivery check,
@@ -24,52 +24,122 @@ diagnostics before sharing them.
 
 ## 1. Create a Telegram bot
 
-Use [@BotFather](https://t.me/BotFather) and follow Telegram's
-[bot tutorial](https://core.telegram.org/bots/tutorial), including `/newbot`. Save the token securely;
-do not paste it into chat, a shell command, or a Git commit. Use a separate bot and token for Atlantic
-testing and do not run multiple instances with the same token.
+1. In Telegram, open [@BotFather](https://t.me/BotFather) and send `/newbot`.
+2. When prompted, choose a display name and a username. The username must end in `bot`; choose it
+   carefully, as Telegram says it cannot be changed later. See Telegram's
+   [bot creation instructions](https://core.telegram.org/bots/features#creating-a-new-bot).
+3. Store the authentication token BotFather returns privately. Anyone with it can control the bot.
+   Do not paste it into another chat, a shell command, or a Git commit. You will put it in the
+   private environment file below.
+4. Note the username so you can find and open the bot in Telegram. After the deployment starts, open
+   its private chat and press **Start** or send `/start`.
+
+Use separate bots and tokens for Atlantic and mainnet. Do not run multiple instances with the same token.
 
 ## 2. Choose a network
 
-- **Atlantic testnet:** follow the [Atlantic guide](./atlantic-testnet.md) for its network settings,
-  compatibility probe, isolated Compose project and testing. Use its Compose commands consistently
-  rather than the mainnet commands below.
-- **Mainnet:** [`.env.example`](../.env.example) supplies the mainnet RPC URL; the application
-  defaults to chain ID `1672`. Continue below only for an intended mainnet deployment.
+- **Atlantic testnet:** use `.env.atlantic` and the isolated `pharos-atlantic` Compose project below.
+- **Mainnet:** use `.env`. [`.env.example`](../.env.example) supplies the mainnet RPC URL; the
+  application defaults to chain ID `1672`.
 
 Keep testnet and mainnet tokens, databases and backup locations separate. Do not repoint an existing
 database or Compose project to a different network.
 
-## 3. Configure mainnet
+## 3. Configure the chosen network
 
-If `.env` already exists, preserve it and review its settings privately. Otherwise copy the example:
+If the chosen environment file already exists, preserve it and review it privately instead of
+overwriting it. Otherwise copy the example using **one** of these blocks:
+
+Mainnet:
 
 ```sh
 cp .env.example .env
 chmod 600 .env
 ```
 
-In `.env`, set `TELEGRAM_BOT_TOKEN` and `POSTGRES_PASSWORD` to private values. Compose uses the
-password for PostgreSQL and the application database URL. `.env` is Git-ignored, but still must not
-be shared or published. Restrict an existing file's permissions too.
+Atlantic:
+
+```sh
+cp .env.example .env.atlantic
+chmod 600 .env.atlantic
+```
+
+In the chosen file, set `TELEGRAM_BOT_TOKEN` and `POSTGRES_PASSWORD` to private values. Compose uses
+the password for PostgreSQL and the application database URL. Both filenames are Git-ignored, but
+still must not be shared or published. Restrict an existing file's permissions too.
+
+### Atlantic settings and compatibility check
+
+For mainnet, skip to the settings table below. For Atlantic, set the following in `.env.atlantic`:
+
+```dotenv
+RPC_URLS=https://atlantic.dplabs-internal.com
+CHAIN_ID=688689
+RPC_RATE_PER_S=0.75
+RPC_MAX_CONCURRENCY=1
+APPROVED_IMPLEMENTATIONS=
+```
+
+The [official Atlantic network page](https://docs.pharos.xyz/getting-started/network/atlantic-testnet)
+lists the RPC and chain ID. The rate and concurrency settings apply per process; account for other
+clients sharing the endpoint. The repository's Atlantic test uses the default staking proxy,
+Multicall3 and pinned ABI, and tests implementation `0xc23417b7De6552e047A55216eC3bBB9Af5430eEE`.
+This is historical structural-test evidence, not proof that the implementation is current or safe.
+Before seeding `APPROVED_IMPLEMENTATIONS` with an independently reviewed address, run the read-only
+compatibility check below. Do not approve an address merely to make startup work.
+
+The empty approval list avoids seeding the application's default mainnet implementation. Existing
+database decisions are separate from this setting. The check requires Python 3.12 or newer and the
+project's development dependencies. Installation accesses the configured package source. If `.venv`
+already exists, review it rather than recreating it; otherwise create it with the first command:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev]'
+python -m pytest -v tests/live/test_live_atlantic.py::test_live_atlantic_conformance --run-live
+```
+
+This test contacts the public Atlantic RPC and checks its chain ID and implementation at a pinned
+block. It uses hard-coded test settings, not `.env.atlantic`. If it fails or the implementation has
+changed, stop and investigate; review the implementation and ABI before changing the allowlist. A
+passing structural probe is not a security audit. For a reviewed matching implementation, set
+`APPROVED_IMPLEMENTATIONS` in `.env.atlantic`; otherwise leave the gate unapproved.
 
 Review these settings in [`.env.example`](../.env.example) and the
 [configuration reference](../architecture.md#configuration):
 
 | Setting | Operator guidance |
 |---|---|
-| `ADMIN_USER_IDS` | Comma-separated numeric Telegram user IDs. Configure only trusted admins; they must send `/start` in a private chat to receive operator alerts. The [Atlantic guide](./atlantic-testnet.md#5-connect-telegram-and-enable-admin-access) describes how to identify an ID privately; use the commands for the correct Compose project. |
+| `ADMIN_USER_IDS` | Comma-separated numeric Telegram user IDs. Configure only trusted admins; leave empty initially if you do not know their IDs. Step 5 explains discovery and activation. |
 | `RPC_URLS` | Ordered, comma-separated HTTP(S) endpoints. Protect URLs containing keys. RPC rate and concurrency limits apply per process. |
 | `UPGRADE_POLICY` | Defaults to `manual`. Review implementations before approval; a passing structural probe alone is not a safety review. |
 | `APPROVED_IMPLEMENTATIONS` | Seeds approvals at worker startup. An admin rejection takes precedence over this list. Do not add an unreviewed address merely to make startup work. |
 | `BACKUP_VOLUME`, `BACKUP_KEEP_DAYS`, `BACKUP_INTERVAL_S` | Backup destination and rotation; see the [backup runbook](./runbook-backup.md). |
 
-## 4. Start and verify mainnet
+## 4. Start the selected deployment
+
+Define `dc` in each new shell, using **only the block for the selected network**. Both the Compose
+interpolation file and the application environment file must match. Avoid conflicting environment
+variables in the shell. For mainnet, this uses Compose's default project name:
 
 ```sh
-docker compose up -d --build
-docker compose ps
-docker compose logs --tail=100 postgres worker bot
+dc() { PHAROS_ENV_FILE=.env docker compose --env-file .env "$@"; }
+```
+
+For Atlantic, the project name separates its Compose resources, including the database volume:
+
+```sh
+dc() { PHAROS_ENV_FILE=.env.atlantic docker compose --env-file .env.atlantic -p pharos-atlantic "$@"; }
+```
+
+Use the same selection for every command in this guide. Keep Atlantic's `BACKUP_VOLUME` separate from
+mainnet's backup location. Then start and inspect the services:
+
+```sh
+dc up -d --build
+dc ps
+dc logs --tail=100 postgres worker bot
 ```
 
 Compose starts `postgres`, `worker`, `bot` and `backup`. Worker and bot apply migrations on startup,
@@ -77,17 +147,38 @@ serialized by a database advisory lock. Allow time for migrations, the initial c
 checks. PostgreSQL, worker and bot have health checks; backup does not. Application checks use
 database heartbeats, so a healthy container alone does not establish correct chain data or delivery.
 
-In a private chat with your bot:
+## 5. Connect Telegram, activate an admin and verify
 
-1. Send `/start`, then `/help` and `/status`. Check the network shown in the welcome message and
-   investigate unavailable or stale data.
-2. As a configured admin who has sent `/start`, send `/admin status`. Check the worker, gate, RPC,
-   indexing and outbox information. Confirm the indexed block advances over time.
-3. Use `/validators`, `/watch` and `/alerts` to set up a suitable test watch and digest. Check actual
-   Telegram delivery; follow the [Atlantic guide](./atlantic-testnet.md) for the full delivery test.
+1. Find the bot by the username chosen in BotFather. Open its private chat and press **Start** or
+   send `/start`. Check that the welcome message names the intended network. Send `/help` and
+   `/status`; investigate unavailable or stale data.
+2. To discover your numeric Telegram user ID without a third-party bot, start only your own private
+   chat first, then run this against the selected deployment:
+
+   ```sh
+   dc exec -T postgres psql -U pharos -d pharos -c 'SELECT user_id, created_at FROM tg_user ORDER BY created_at;'
+   ```
+
+   The row created by `/start` contains your ID. If other people have already started the bot,
+   identify the correct row carefully; do not guess. IDs are private user data. For additional admins,
+   compare the list before and after each trusted person starts a private chat; identify each ID
+   before proceeding.
+3. Add the trusted numeric IDs, separated by commas, to `ADMIN_USER_IDS` in the selected environment
+   file. Recreate services with `dc up -d`. Each admin must send `/start` in their own private chat to
+   receive operator alerts. Send `/admin status` as an admin; check worker, gate, RPC, indexing and
+   outbox information, and confirm the indexed block advances over time.
+4. Send `/validators`, choose a displayed validator number, and send `/validator <number>` and
+   `/watch <number>` with that number substituted. Send `/watch` to check the list, then `/alerts`
+   to check that epoch-close digests are enabled; use the toggle button if needed. Verify actual
+   Telegram delivery after an epoch closes; the
+   [Atlantic testing guide](./atlantic-testnet.md) covers the full six-epoch check. Optional:
+   `/wallet add <public-address> test` and `/positions` track a public wallet; never provide its key.
+
+The bot starts from a current baseline, not complete chain history. First reconciliation is a silent
+baseline. `/stop` deletes the user's stored data; do not use it before checking any delivery evidence.
 
 Changing the environment file requires recreating affected containers, for example with
-`docker compose up -d`. Recheck health and status afterwards. Never share unredacted logs.
+`dc up -d`. Recheck health and status afterwards. Never share unredacted logs.
 
 ## Operations
 
@@ -128,14 +219,15 @@ notice rather than sent individually. See [architecture](../architecture.md) for
 ### Backups and recovery
 
 The backup service runs a database dump at startup and then daily by default, keeping dumps for 14
-days by default. Check `docker compose logs backup` and arrange encrypted off-host copies. The
+days by default. Check `dc logs backup` and arrange encrypted off-host copies. The
 [backup and restore runbook](./runbook-backup.md) covers restore checks, recovery, data that cannot
 be rebuilt and possible duplicate alerts. A real-deployment restore drill remains a rollout criterion.
+Its `docker compose` commands must use the same network-specific `dc` selection defined above.
 Do not delete Compose volumes as a troubleshooting shortcut.
 
 ## Troubleshooting
 
-Use `docker compose ps` and `docker compose logs --tail=100 postgres worker bot backup` locally;
+Use `dc ps` and `dc logs --tail=100 postgres worker bot backup` locally;
 redact sensitive material before sharing.
 
 | Symptom | Check |
