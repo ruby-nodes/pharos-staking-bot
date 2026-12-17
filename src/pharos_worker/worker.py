@@ -46,6 +46,8 @@ POOL_EVENTS = {
     "CommissionRateChanged", "DelegationEnabledChanged", "OwnerNominated", "OwnershipTransferred",
 }
 MAX_WINDOWS_PER_TICK = 30
+# While the gate is closed on a rejected implementation, how often to check whether the proxy was upgraded again.
+REJECTED_WATCH_INTERVAL_S = 60.0
 
 
 class IntegrityHalt(Exception):
@@ -79,6 +81,7 @@ class WorkerState:
     rpc_ok_at: datetime | None = None
     rpc_down_since: float | None = None
     last_retention: float | None = None
+    last_rejected_watch: float | None = None
     last_error: str | None = None
 
 
@@ -495,6 +498,12 @@ class Worker:
         self.state.rescanned_epochs.add(current_epoch)
         start = (last_event["boundary_block"] + 1) if last_event and last_event["boundary_block"] else baseline["block_number"] + 1
         start = max(start, baseline["block_number"] + 1)
+        async with self.engine.connect() as conn:
+            if await repo.rejected_since(conn, start) is not None:
+                # Never ingest events from a period in which a rejected implementation was live: the gate moved
+                # past it at its own upgrade block, so the re-scan starts there.
+                gate = await repo.get_gate(conn)
+                start = max(start, gate["upgrade_block"] if gate and gate["upgrade_block"] is not None else block + 1)
         log.warning("epoch ahead of stored epochs; re-scanning", extra={"current_epoch": current_epoch, "from": start, "to": block})
         impl, _ = await self._impl()
         frm = start
@@ -514,8 +523,13 @@ class Worker:
                 await self._apply_facts(conn, events)
             frm = to + 1
 
-    async def handle_impl_change(self, observed: str | None, block: int) -> None:
-        """Implementation changed without a processed Upgraded log: find the change block, rewind and close the gate."""
+    async def handle_impl_change(self, observed: str | None, block: int, after_rejection: bool = False) -> None:
+        """Implementation changed without a processed Upgraded log: find the change block, rewind and close the gate.
+
+        With `after_rejection` the gate is closed on a rejected implementation and the proxy moved away from it.
+        The cursor then moves forward to just before the change, so nothing from the rejected implementation's
+        period is ingested, and the global state, every pool and every tracked wallet are marked for re-reading.
+        """
         impl, _ = await self._impl()
         if observed is None or impl is None:
             return
@@ -547,20 +561,51 @@ class Worker:
         hdr = await self.reader.header(upgrade_block - 1)
         if not isinstance(hdr, Ok):
             return
+        if after_rejection:
+            reason = "implementation changed after a rejected implementation, verification pending"
+            detail = (f"the proxy was upgraded away from the rejected implementation {impl}; events from its period "
+                      f"are not ingested, and pools and wallets are re-read after approval")
+            cursor_shown = None  # the snapshots are older than the cursor, which skips the rejected period
+        else:
+            reason = "implementation changed, verification pending"
+            detail = "implementation changed in reads without a processed Upgraded event"
+            cursor_shown = hdr.value.number
         async with self.engine.begin() as conn:
             await conn.execute(delete(m.chain_event).where(m.chain_event.c.block_number >= upgrade_block))
             await repo.set_cursor(conn, hdr.value.number, hdr.value.hash, ts(hdr.value.timestamp))
             await repo.upsert_impl(conn, addr_bytes(observed), self.reader.bundle.sha256, "probing", first_seen_block=upgrade_block)
-            await repo.set_gate(conn, addr_bytes(observed), False, "implementation changed, verification pending", upgrade_block)
+            await repo.set_gate(conn, addr_bytes(observed), False, reason, upgrade_block)
+            if after_rejection:
+                await repo.mark_dirty(conn, "global", [b"chain"], hdr.value.number)
+                await repo.mark_dirty(conn, "pool", await repo.all_pool_ids(conn), hdr.value.number)
+                await repo.mark_dirty(conn, "wallet", await repo.tracked_wallets(conn), hdr.value.number)
             await notify_admins(conn, self.settings.admin_user_ids, "gate_closed", f"{observed.lower()}:{upgrade_block}",
-                                "upgrade gate closed", gate_closed_lines(
-                                    observed, upgrade_block, hdr.value.number,
-                                    "implementation changed in reads without a processed Upgraded event"))
-            self._crash("gate:impl_change_before_commit")
+                                "upgrade gate closed", gate_closed_lines(observed, upgrade_block, cursor_shown, detail))
+            self._crash("gate:rejected_impl_change_before_commit" if after_rejection else "gate:impl_change_before_commit")
         log.error("implementation change detected in reads; gate closed",
-                  extra={"upgrade_block": upgrade_block, "implementation": observed})
+                  extra={"upgrade_block": upgrade_block, "implementation": observed, "after_rejection": after_rejection})
         await self.gate.evaluate(observed, max(block, upgrade_block), upgrade_block)
         await self.gate.try_reopen()
+
+    async def follow_rejected_implementation(self, block: int) -> None:
+        """While the gate is closed on a rejected implementation, check every REJECTED_WATCH_INTERVAL_S whether the
+        proxy was upgraded again; if so, move the gate to the new implementation. A failed read changes nothing."""
+        now = self.clock()
+        last = self.state.last_rejected_watch
+        if last is not None and now - last < REJECTED_WATCH_INTERVAL_S:
+            return
+        async with self.engine.connect() as conn:
+            gate = await repo.get_gate(conn)
+            row = await repo.get_impl(conn, gate["implementation"]) if gate else None
+        if gate is None or gate["is_open"] or gate["halted"] or row is None or row["gate_status"] != "rejected":
+            return
+        self.state.last_rejected_watch = now
+        current = (await self.reader.read_many([], block)).implementation
+        if current is None or addr_bytes(current) == gate["implementation"]:
+            return
+        log.warning("proxy upgraded away from a rejected implementation",
+                    extra={"implementation": current, "rejected": addr_str(gate["implementation"])})
+        await self.handle_impl_change(current, block, after_rejection=True)
 
     # ------------------------------------------------------------ periodic sweeps
 
@@ -649,6 +694,7 @@ class Worker:
             return "baseline_pending"
         if not await self.gate.try_reopen():
             await self.gate.resume_probe(pinned.number)
+            await self.follow_rejected_implementation(pinned.number)
             if not await self.gate.try_reopen():
                 return "gate_closed"
         try:

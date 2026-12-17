@@ -597,16 +597,20 @@ class BotService:
         address = parse_impl_address(text)
         checksum = to_checksum_address(address)
         async with self.engine.begin() as conn:
-            row = await repo.get_impl(conn, address)
+            # The row lock serialises concurrent decisions for one address.
+            row = await repo.get_impl(conn, address, for_update=True)
             if row is None:
                 raise UserError("The worker has not seen this implementation. Check the address in /admin status.")
             status = row["gate_status"]
-            if status == "approved" and decision == "approved":
-                return f"{checksum} is already approved."
-            if status == "approved":
-                raise UserError("An approved implementation cannot be rejected with this command.")
-            if decision == "rejected" and row["decision"] == "rejected":
+            # Compare with the newest recorded decision, not the last applied one: the worker applies only the
+            # newest, so skipping a decision that differs from it would let an older one win.
+            latest = await repo.latest_impl_decision(conn, address) or row["decision"]
+            if decision == "rejected" and latest == "rejected":
                 return f"{checksum} is already rejected."
+            if status == "approved" and latest != "rejected":
+                if decision == "approved":
+                    return f"{checksum} is already approved."
+                raise UserError("An approved implementation cannot be rejected with this command.")
             gate = await repo.get_gate(conn)
             decision_id = await repo.record_impl_decision(conn, address, decision, hash_user_id(user_id))
             verdict = (row["conformance_report"] or {}).get("verdict", "not probed")
@@ -622,8 +626,13 @@ class BotService:
                 replay = f" and replays from block {gate['upgrade_block']:,}"
             return (f"Approval recorded for {checksum} (status {status}, probe verdict {verdict}). The worker applies "
                     f"it on its next poll, reopens the upgrade gate{replay}.")
+        if not is_gate_impl:
+            return (f"Rejection recorded for {checksum} (probe verdict {verdict}). The worker will not open the "
+                    f"upgrade gate on this implementation.")
         return (f"Rejection recorded for {checksum} (probe verdict {verdict}). The upgrade gate stays closed and "
-                f"ingestion and alerts remain paused until another implementation is approved.")
+                f"ingestion and alerts remain paused. The worker keeps checking the proxy: if it is upgraded to "
+                f"another implementation, admins are alerted and can approve that one, and ingestion then resumes "
+                f"from its upgrade block. Events from the period of the rejected implementation are not ingested.")
 
     async def heartbeat(self, ok: bool, error: str | None = None) -> None:
         endpoints = self.reader.rpc.endpoint_status()

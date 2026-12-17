@@ -113,3 +113,34 @@ def upgrade_scenario(base_ts: int | None = None) -> FakeChain:
     c.mutate(5900, delegate)
     c.add_log("StakeDelegated", 5900, delegator=W2, poolId=P1, amount=200 * E18, effectiveEpoch=102)
     return c
+
+
+THIRD_IMPL = to_checksum_address("0x" + "ef" * 20)
+THIRD_UPGRADE_BLOCK = 6500
+
+
+def reupgrade_scenario(base_ts: int | None = None) -> FakeChain:
+    """upgrade_scenario() for an admin rejection of OTHER_IMPL: an epoch change at block 5000 while OTHER_IMPL is
+    live, then an `Upgraded` log at block 6500 to THIRD_IMPL (passes the probe) and a stake change at block 6600."""
+    from fakechain import NEW_IMPL
+
+    c = upgrade_scenario(base_ts)
+
+    def epoch_change(s):  # noqa: ANN001
+        s.epoch = 102
+
+    c.mutate(5000, epoch_change)
+    c.add_log("EpochChange", 5000, epochNumber=102, blockNumber=5000, timestamp=c.base_ts + 5000,
+              totalStake=1530 * E18, activeValidators=[P1, P2])
+    c.code[THIRD_IMPL] = c.code[NEW_IMPL]
+    c.impl_schedule.append((THIRD_UPGRADE_BLOCK, THIRD_IMPL))
+    c.add_log("Upgraded", THIRD_UPGRADE_BLOCK, implementation=THIRD_IMPL)
+
+    def delegate(s):  # noqa: ANN001
+        s.positions[(P1, W1)].stake += 10 * E18
+        s.positions[(P1, W1)].principal += 10 * E18
+        s.pools[P1].total_stake += 10 * E18
+
+    c.mutate(6600, delegate)
+    c.add_log("StakeDelegated", 6600, delegator=W1, poolId=P1, amount=10 * E18, effectiveEpoch=103)
+    return c

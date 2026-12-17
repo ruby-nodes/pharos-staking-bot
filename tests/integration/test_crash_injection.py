@@ -7,6 +7,7 @@ identical chain state and the same outbox rows, with no duplicates and none miss
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -26,8 +27,8 @@ from pharos_store import repo
 from pharos_store.db import make_engine
 from pharos_store.rows import addr_bytes
 from pharos_worker.retention import run_retention
-from pharos_worker.worker import CrashPoint, Worker
-from scenario import OTHER_IMPL, P1, P2, W1, upgrade_scenario
+from pharos_worker.worker import REJECTED_WATCH_INTERVAL_S, CrashPoint, Worker
+from scenario import OTHER_IMPL, P1, P2, THIRD_IMPL, W1, reupgrade_scenario, upgrade_scenario
 
 pytestmark = pytest.mark.integration
 ADMIN, WATCHERS = 900, (10, 11)
@@ -45,8 +46,14 @@ def _stable(value: Any, idmap: dict[int, str]) -> Any:
 
 
 def _stable_key(key: str, idmap: dict[int, str]) -> str:
+    key = _stable_decision(key)
     match = re.fullmatch(r"(sd:\d+:|dl:\d+:c)(\d+)(:p\d+)?", key)
     return f"{match[1]}{idmap[int(match[2])]}{match[3] or ''}" if match else key
+
+
+def _stable_decision(text: str) -> str:
+    """The impl_rejected subject names the decision ID, a sequence value that differs between databases."""
+    return re.sub(r"((?:impl_rejected:|'kind': 'impl_rejected', 'subject': ')[0-9a-f]{40}:)\d+", r"\1D", text)
 
 
 async def dump(engine, idmap: dict[int, str]) -> dict[str, list[tuple]]:  # noqa: ANN001
@@ -60,7 +67,7 @@ async def dump(engine, idmap: dict[int, str]) -> dict[str, list[tuple]]:  # noqa
         rows = (await conn.execute(select(q.dedup_key, q.user_id, q.alert_type, q.payload, q.rendered_html,
                                           q.plain_text, q.status))).all()
         out["notification_outbox"] = sorted(
-            (_stable_key(r.dedup_key, idmap), r.user_id, r.alert_type, repr(_stable(r.payload, idmap)),
+            (_stable_key(r.dedup_key, idmap), r.user_id, r.alert_type, _stable_decision(repr(_stable(r.payload, idmap))),
              re.sub(r"(sd|dl):(\d+):c?\d+", r"\1:\2", r.rendered_html), r.plain_text, r.status) for r in rows
         )
     return out
@@ -85,14 +92,18 @@ class Crash:
             raise CrashPoint(point)
 
 
-async def pipeline(db_url: str, crash: Crash, *, upgraded_log: bool = True) -> dict[str, list[tuple]]:
-    chain = upgrade_scenario()
+async def pipeline(db_url: str, crash: Crash, *, upgraded_log: bool = True, rejected: bool = False) -> dict[str, list[tuple]]:
+    """With `rejected`, admins reject OTHER_IMPL; the proxy is then upgraded to THIRD_IMPL, which is approved."""
+    chain = reupgrade_scenario() if rejected else upgrade_scenario()
     if not upgraded_log:  # the implementation change is then only visible in reads
         chain.logs = [lg for lg in chain.logs if int(lg["blockNumber"], 16) != 4500]
     settings = make_settings(db_url, admin_user_ids=[ADMIN], eval_interval_s=0.001)
+    # The rejected-gate watch runs at most once per interval; this clock makes it due on every tick.
+    ticks = itertools.count(step=REJECTED_WATCH_INTERVAL_S)
+    clock = {"clock": lambda: float(next(ticks))} if rejected else {}
 
     async def start() -> Worker:
-        w = Worker(make_engine(db_url), make_reader(chain, settings), settings, crash_hook=crash)
+        w = Worker(make_engine(db_url), make_reader(chain, settings), settings, crash_hook=crash, **clock)
         await w.gate.startup()
         return w
 
@@ -125,6 +136,19 @@ async def pipeline(db_url: str, crash: Crash, *, upgraded_log: bool = True) -> d
             if not (await conn.execute(select(m.implementation_decision))).first():
                 await repo.record_impl_decision(conn, addr_bytes(OTHER_IMPL), "approved", "admin-hash")
 
+    def decide(implementation: str, decision: str) -> Callable[[Worker], Awaitable[None]]:
+        async def record(w: Worker) -> None:
+            d = m.implementation_decision.c
+            async with w.engine.begin() as conn:
+                if not (await conn.execute(select(d.id).where(d.address == addr_bytes(implementation),
+                                                              d.decision == decision))).first():
+                    await repo.record_impl_decision(conn, addr_bytes(implementation), decision, "admin-hash")
+        return record
+
+    async def reupgrade(w: Worker) -> None:
+        chain.head = 7000
+        await run_until_idle(w)
+
     async def stuck_outbox(w: Worker) -> None:
         async with w.engine.begin() as conn:
             await conn.execute(pg_insert(m.notification_outbox).values(
@@ -143,14 +167,19 @@ async def pipeline(db_url: str, crash: Crash, *, upgraded_log: bool = True) -> d
         await run_retention(w.engine, settings, now=LATER, crash=w._crash)
 
     try:
-        for fn in (until_idle, head, until_idle, approve, until_idle, until_idle, stuck_outbox, deliver_some):
+        steps: tuple[Callable[[Worker], Awaitable[Any]], ...] = (
+            (until_idle, head, decide(OTHER_IMPL, "rejected"), until_idle, reupgrade, until_idle,
+             decide(THIRD_IMPL, "approved"), until_idle, until_idle, stuck_outbox, deliver_some) if rejected else
+            (until_idle, head, until_idle, approve, until_idle, until_idle, stuck_outbox, deliver_some))
+        for fn in steps:
             await step(fn)
         idmap = await change_ids(worker.engine)  # retention below deletes old state changes
         await step(retention)
         async with worker.engine.connect() as conn:
             gate = await repo.get_gate(conn)
             cur = await repo.get_cursor(conn)
-        assert gate["is_open"] and cur["last_block"] == 5995
+        assert gate["is_open"] and cur["last_block"] == (6995 if rejected else 5995)
+        assert gate["implementation"] == addr_bytes(THIRD_IMPL if rejected else OTHER_IMPL)
         return await dump(worker.engine, idmap)
     finally:
         await worker.reader.rpc.aclose()
@@ -219,6 +248,31 @@ async def test_crash_while_closing_gate_on_implementation_change_seen_in_reads(
         return {**d, "contract_implementation": rows}
 
     assert_same(probe_block_free(got), probe_block_free(clean_runs[False]))
+
+
+REJECTED_POINTS = [
+    ("gate:decision_before_commit", 1), ("gate:rejected_impl_change_before_commit", 1), ("gate:probe_before_commit", 2),
+    ("gate:decision_before_commit", 2), ("gate:reopen_before_commit", 1), ("window:after_commit", 3),
+]
+
+
+@pytest.mark.parametrize("point,nth", REJECTED_POINTS, ids=[f"{p}#{n}" for p, n in REJECTED_POINTS])
+async def test_crash_while_moving_a_rejected_gate_to_a_later_upgrade(
+    db_url: str, clean_runs: dict, point: str, nth: int,
+) -> None:
+    """Review R2: OTHER_IMPL is rejected, the proxy is upgraded to THIRD_IMPL, and the gate follows it."""
+    if "rejected" not in clean_runs:
+        clean_runs["rejected"] = await pipeline(db_url, Crash(None), rejected=True)
+        await reset(db_url)
+    crash = Crash(point, nth)
+    got = await pipeline(db_url, crash, rejected=True)
+    assert crash.fired == [point], f"{point}#{nth} was not reached: {crash.hits}"
+    assert_same(got, clean_runs["rejected"])
+    keys = [row[0] for row in got["notification_outbox"]]
+    assert f"op:{ADMIN}:gate_closed:{THIRD_IMPL.lower()}:6500" in keys
+    assert f"op:{ADMIN}:gate_reopened:{addr_bytes(THIRD_IMPL).hex()}:6500" in keys
+    epochs = {int(r[0]) for r in got["epoch"]}
+    assert 101 in epochs and 102 not in epochs  # the epoch change at block 5000 was emitted under the rejected impl
 
 
 # ---------------------------------------------------------------- outbox sender

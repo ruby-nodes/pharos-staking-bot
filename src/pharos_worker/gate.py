@@ -113,6 +113,9 @@ class GateController:
                                     "implementation rejected", [
                                         f"Implementation {impl} was rejected by an admin.",
                                         "The upgrade gate stays closed; ingestion and alerts remain paused.",
+                                        "The worker keeps checking the proxy. If it is upgraded to another "
+                                        "implementation, admins are alerted and can approve that one; events from "
+                                        "the period of the rejected implementation are not ingested.",
                                         f"To reverse this, use /approve_impl {impl}.",
                                     ])
             self.crash("gate:decision_before_commit")

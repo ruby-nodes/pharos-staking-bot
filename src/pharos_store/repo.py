@@ -48,8 +48,9 @@ async def halt(conn: AsyncConnection, reason: str) -> None:
     await conn.execute(update(m.gate_state).values(halted=True, halt_reason=reason, is_open=False, updated_at=func.now()))
 
 
-async def get_impl(conn: AsyncConnection, address: bytes) -> dict[str, Any] | None:
-    row = (await conn.execute(select(m.contract_implementation).where(m.contract_implementation.c.address == address))).mappings().first()
+async def get_impl(conn: AsyncConnection, address: bytes, for_update: bool = False) -> dict[str, Any] | None:
+    q = select(m.contract_implementation).where(m.contract_implementation.c.address == address)
+    row = (await conn.execute(q.with_for_update() if for_update else q)).mappings().first()
     return dict(row) if row else None
 
 
@@ -110,6 +111,22 @@ async def record_impl_decision(conn: AsyncConnection, address: bytes, decision: 
         insert(m.implementation_decision).values(address=address, decision=decision, admin_hash=admin_hash)
         .returning(m.implementation_decision.c.id)
     )).scalar_one()
+
+
+async def latest_impl_decision(conn: AsyncConnection, address: bytes) -> str | None:
+    """The newest recorded admin decision for an address, applied or not. The worker applies only this one."""
+    d = m.implementation_decision.c
+    return (await conn.execute(
+        select(d.decision).where(d.address == address).order_by(d.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+async def rejected_since(conn: AsyncConnection, block: int) -> int | None:
+    """First block from `block` on at which a now rejected implementation became live, if any."""
+    ci = m.contract_implementation.c
+    return (await conn.execute(
+        select(func.min(ci.first_seen_block)).where(ci.gate_status == "rejected", ci.first_seen_block >= block)
+    )).scalar()
 
 
 async def unapplied_decisions(conn: AsyncConnection) -> list[dict[str, Any]]:
